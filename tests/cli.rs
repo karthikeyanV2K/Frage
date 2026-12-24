@@ -204,3 +204,67 @@ fn cli_compact_command_rewrites_card() {
     assert_eq!(check.generation, 3);
     assert_eq!(check.objects_checked, pushed.objects_pushed);
 }
+
+#[test]
+fn cli_rebase_command_replays_onto_upstream() {
+    let root = TempDir::new("rebase-repo");
+    let state = TempDir::new("rebase-state");
+    let secret = totp::generate_secret();
+    let mut repo =
+        Repository::initialize_local(&root.path, PASSPHRASE, &secret[..], KdfConfig::for_tests())
+            .unwrap();
+    fs::write(root.path.join("base.txt"), "base\n").unwrap();
+    repo.add_paths(&["base.txt".to_string()]).unwrap();
+    repo.commit("base", "alice").unwrap();
+    repo.create_branch("feature", None).unwrap();
+    repo.switch_branch("feature").unwrap();
+    fs::write(root.path.join("feature.txt"), "feature\n").unwrap();
+    repo.add_paths(&["feature.txt".to_string()]).unwrap();
+    repo.commit("feature work", "alice").unwrap();
+    repo.switch_branch("main").unwrap();
+    fs::write(root.path.join("main.txt"), "main\n").unwrap();
+    repo.add_paths(&["main.txt".to_string()]).unwrap();
+    repo.commit("main work", "alice").unwrap();
+    repo.switch_branch("feature").unwrap();
+    let old_tip = repo.head_commit().unwrap();
+
+    let code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_frage"))
+        .args([
+            "--repository",
+            root.path.to_str().unwrap(),
+            "rebase",
+            "main",
+        ])
+        .env("FRAGE_PASSPHRASE", PASSPHRASE)
+        .env("FRAGE_TOTP", &code)
+        .env("FRAGE_STATE_DIR", &state.path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "rebase failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Rebased 1 commit(s) onto main:"),
+        "stdout: {stdout}"
+    );
+
+    let reopened = Repository::open(&root.path, PASSPHRASE, &code, now_unix()).unwrap();
+    assert_eq!(reopened.state.head, "feature");
+    assert_ne!(reopened.head_commit().unwrap(), old_tip);
+    assert_eq!(
+        fs::read_to_string(root.path.join("feature.txt")).unwrap(),
+        "feature\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path.join("main.txt")).unwrap(),
+        "main\n"
+    );
+    let status = reopened.status().unwrap();
+    assert!(status.staged.is_empty());
+    assert!(status.unstaged.is_empty());
+    assert!(status.untracked.is_empty());
+}

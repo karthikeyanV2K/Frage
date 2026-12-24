@@ -7,7 +7,7 @@ use frage::remote::{
     check_card, clone_repository, compact_card, pull_repository, pull_repository_with_options,
     push_repository, recover_card, CardRemote, SyncOptions,
 };
-use frage::repository::{MergeOutcome, ObjectKind, PullRequestState, Repository};
+use frage::repository::{MergeOutcome, ObjectKind, PullRequestState, RebaseOutcome, Repository};
 use frage::store::CardStore;
 use frage::totp;
 use frage::util::{now_unix, random_hex};
@@ -298,6 +298,177 @@ fn local_workflow_branches_merge_tags_and_pull_requests() {
     // A tampered state file fails authentication rather than being parsed.
     fs::write(root.path.join(".frage").join("STATE.FRAGE"), b"tampered").unwrap();
     assert!(Repository::open(&root.path, PASSPHRASE, &code(&secret), now_unix()).is_err());
+}
+
+#[test]
+fn rebase_replays_linear_commits_onto_updated_upstream() {
+    let root = TempDir::new("rebase");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+
+    write(&root.path, "base.txt", "base\n");
+    repo.add_paths(&["base.txt".to_string()]).unwrap();
+    let base_commit = repo.commit("base", "tester").unwrap();
+
+    repo.create_branch("feature", None).unwrap();
+    repo.switch_branch("feature").unwrap();
+    write(&root.path, "feature.txt", "feature one\n");
+    repo.add_paths(&["feature.txt".to_string()]).unwrap();
+    let old_feature1 = repo.commit("feature one", "alice").unwrap();
+    write(&root.path, "feature2.txt", "feature two\n");
+    repo.add_paths(&["feature2.txt".to_string()]).unwrap();
+    let old_feature2 = repo.commit("feature two", "bob").unwrap();
+
+    repo.switch_branch("main").unwrap();
+    write(&root.path, "main.txt", "main one\n");
+    repo.add_paths(&["main.txt".to_string()]).unwrap();
+    let main_commit = repo.commit("main one", "tester").unwrap();
+
+    repo.switch_branch("feature").unwrap();
+    let new_tip = match repo.rebase_onto("main").unwrap() {
+        RebaseOutcome::Rebased {
+            commit,
+            commits_replayed,
+        } => {
+            assert_eq!(commits_replayed, 2);
+            commit
+        }
+        other => panic!("expected rebase, got {other:?}"),
+    };
+    assert_eq!(repo.state.branches.get("feature"), Some(&new_tip));
+    assert_eq!(repo.state.branches.get("main"), Some(&main_commit));
+    assert_ne!(new_tip, old_feature2);
+    let new2 = repo.read_commit(&new_tip).unwrap();
+    assert_eq!(new2.author, "bob");
+    assert_eq!(new2.message, "feature two");
+    assert_eq!(new2.parents.len(), 1);
+    let new1_id = new2.parents[0].clone();
+    assert_ne!(new1_id, old_feature1);
+    let new1 = repo.read_commit(&new1_id).unwrap();
+    assert_eq!(new1.author, "alice");
+    assert_eq!(new1.message, "feature one");
+    assert_eq!(new1.parents, vec![main_commit.clone()]);
+
+    assert_eq!(read(&root.path, "base.txt"), "base\n");
+    assert_eq!(read(&root.path, "main.txt"), "main one\n");
+    assert_eq!(read(&root.path, "feature.txt"), "feature one\n");
+    assert_eq!(read(&root.path, "feature2.txt"), "feature two\n");
+    let status = repo.status().unwrap();
+    assert!(status.staged.is_empty());
+    assert!(status.unstaged.is_empty());
+    assert!(status.untracked.is_empty());
+    assert_eq!(repo.check_local().unwrap().branches_checked, 2);
+    let history_ids: BTreeSet<String> = repo
+        .history(Some("feature"), false, 10)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(
+        history_ids,
+        BTreeSet::from([
+            new_tip.clone(),
+            new1_id,
+            main_commit.clone(),
+            base_commit.clone()
+        ])
+    );
+
+    // Rebase is idempotent once the upstream is contained.
+    assert_eq!(repo.rebase_onto("main").unwrap(), RebaseOutcome::UpToDate);
+    assert_eq!(repo.state.branches.get("feature"), Some(&new_tip));
+
+    // A branch behind upstream fast-forwards with a clean worktree update.
+    repo.create_branch("behind", Some(&base_commit)).unwrap();
+    repo.switch_branch("behind").unwrap();
+    assert!(!root.path.join("feature.txt").exists());
+    let outcome = repo.rebase_onto("main").unwrap();
+    assert_eq!(
+        outcome,
+        RebaseOutcome::FastForward {
+            commit: main_commit.clone()
+        }
+    );
+    assert_eq!(repo.state.branches.get("behind"), Some(&main_commit));
+    assert_eq!(read(&root.path, "base.txt"), "base\n");
+    assert_eq!(read(&root.path, "main.txt"), "main one\n");
+    assert_eq!(repo.status().unwrap().untracked.len(), 0);
+    assert!(repo.check_local().is_ok());
+}
+
+#[test]
+fn rebase_conflicts_and_guards_leave_branch_and_worktree_unchanged() {
+    let root = TempDir::new("rebase-conflict");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+
+    write(&root.path, "a.txt", "base\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    let base_commit = repo.commit("base", "tester").unwrap();
+
+    repo.create_branch("topic", None).unwrap();
+    repo.switch_branch("topic").unwrap();
+    write(&root.path, "a.txt", "topic\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    let topic_commit = repo.commit("topic change", "tester").unwrap();
+
+    repo.switch_branch("main").unwrap();
+    write(&root.path, "a.txt", "main\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    let main_commit = repo.commit("main change", "tester").unwrap();
+
+    repo.switch_branch("topic").unwrap();
+    let before_snapshot = snapshot_tree(&root.path);
+    match repo.rebase_onto("main").unwrap() {
+        RebaseOutcome::Conflict { commit, paths } => {
+            assert_eq!(commit, topic_commit);
+            assert_eq!(paths, vec!["a.txt".to_string()]);
+        }
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    assert_eq!(repo.state.branches.get("topic"), Some(&topic_commit));
+    assert_eq!(repo.state.branches.get("main"), Some(&main_commit));
+    assert_eq!(read(&root.path, "a.txt"), "topic\n");
+    assert_eq!(snapshot_tree(&root.path), before_snapshot);
+    assert!(repo.status().unwrap().staged.is_empty());
+    assert!(repo.status().unwrap().unstaged.is_empty());
+    assert!(repo.check_local().is_ok());
+
+    // Dirty working trees are refused before any replay.
+    write(&root.path, "a.txt", "dirty\n");
+    let dirty_snapshot = snapshot_tree(&root.path);
+    let err = repo.rebase_onto("main").unwrap_err();
+    assert!(
+        format!("{err:#}").contains("uncommitted changes"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(repo.state.branches.get("topic"), Some(&topic_commit));
+    assert_eq!(snapshot_tree(&root.path), dirty_snapshot);
+    repo.restore_paths(&["a.txt".to_string()]).unwrap();
+
+    // Merge commits in the replayed range are rejected.
+    repo.create_branch("side", Some(&base_commit)).unwrap();
+    repo.switch_branch("side").unwrap();
+    write(&root.path, "side.txt", "side\n");
+    repo.add_paths(&["side.txt".to_string()]).unwrap();
+    repo.commit("side work", "tester").unwrap();
+    repo.switch_branch("topic").unwrap();
+    match repo
+        .merge_branches("side", "topic", "tester", "merge side")
+        .unwrap()
+    {
+        MergeOutcome::Merged { .. } => {}
+        other => panic!("expected merge commit, got {other:?}"),
+    }
+    let merged_tip = repo.state.branches.get("topic").cloned().unwrap();
+    let err = repo.rebase_onto("main").unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot rebase merge commit"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(repo.state.branches.get("topic"), Some(&merged_tip));
+    assert_eq!(read(&root.path, "side.txt"), "side\n");
+    assert_eq!(read(&root.path, "a.txt"), "topic\n");
 }
 
 #[test]

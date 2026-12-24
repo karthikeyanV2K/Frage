@@ -244,6 +244,22 @@ pub enum MergeOutcome {
     Conflict { paths: Vec<String> },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RebaseOutcome {
+    UpToDate,
+    FastForward {
+        commit: String,
+    },
+    Rebased {
+        commit: String,
+        commits_replayed: usize,
+    },
+    Conflict {
+        commit: String,
+        paths: Vec<String>,
+    },
+}
+
 #[derive(Default)]
 struct BuildNode {
     files: BTreeMap<String, IndexEntry>,
@@ -1049,7 +1065,7 @@ impl Repository {
     fn ensure_clean_checkout(&self, target: &BTreeMap<String, IndexEntry>) -> Result<()> {
         let status = self.status()?;
         if !status.staged.is_empty() || !status.unstaged.is_empty() {
-            bail!("working tree has uncommitted changes; commit or restore before switching or merging");
+            bail!("working tree has uncommitted changes; commit or restore before switching, merging or rebasing");
         }
         let conflicts: Vec<String> = status
             .untracked
@@ -1245,31 +1261,7 @@ impl Repository {
         };
         let ours = self.flatten_commit_tree(&target_commit)?;
         let theirs = self.flatten_commit_tree(&source_commit)?;
-
-        let mut paths: BTreeSet<String> = BTreeSet::new();
-        paths.extend(base_entries.keys().cloned());
-        paths.extend(ours.keys().cloned());
-        paths.extend(theirs.keys().cloned());
-        let mut merged = BTreeMap::new();
-        let mut conflicts = Vec::new();
-        for path in paths {
-            let b = base_entries.get(&path);
-            let o = ours.get(&path);
-            let t = theirs.get(&path);
-            let chosen: Option<IndexEntry> = if o == t {
-                o.cloned()
-            } else if o == b {
-                t.cloned()
-            } else if t == b {
-                o.cloned()
-            } else {
-                conflicts.push(path.clone());
-                None
-            };
-            if let Some(entry) = chosen {
-                merged.insert(path, entry);
-            }
-        }
+        let (merged, conflicts) = merge_entry_maps(&base_entries, &ours, &theirs);
         if !conflicts.is_empty() {
             return Ok(MergeOutcome::Conflict { paths: conflicts });
         }
@@ -1295,6 +1287,106 @@ impl Repository {
             .insert(target_branch.to_string(), commit_id.clone());
         self.save_state()?;
         Ok(MergeOutcome::Merged { commit: commit_id })
+    }
+
+    /// Rebase the currently checked-out branch onto `upstream` (a branch, tag
+    /// or commit reference). The current branch's linear commits that are not
+    /// reachable from `upstream` are replayed in order with the same
+    /// file-level three-way merge as `merge`, preserving each commit's author,
+    /// message and timestamp. A conflict, a dirty working tree, or a merge
+    /// commit in the replayed range aborts without changing refs or files.
+    pub fn rebase_onto(&mut self, upstream: &str) -> Result<RebaseOutcome> {
+        let head_branch = self.state.head.clone();
+        let old_tip = self
+            .head_commit()
+            .ok_or_else(|| anyhow!("current branch has no commits to rebase"))?;
+        let upstream_commit = self.resolve_commit(upstream)?;
+
+        if upstream_commit == old_tip || self.is_ancestor(&upstream_commit, &old_tip)? {
+            return Ok(RebaseOutcome::UpToDate);
+        }
+
+        if self.is_ancestor(&old_tip, &upstream_commit)? {
+            let entries = self.flatten_commit_tree(&upstream_commit)?;
+            self.ensure_clean_checkout(&entries)?;
+            self.checkout_entries(&entries)?;
+            self.state.index = entries;
+            self.state
+                .branches
+                .insert(head_branch, upstream_commit.clone());
+            self.save_state()?;
+            return Ok(RebaseOutcome::FastForward {
+                commit: upstream_commit,
+            });
+        }
+
+        let status = self.status()?;
+        if !status.staged.is_empty() || !status.unstaged.is_empty() {
+            bail!("working tree has uncommitted changes; commit or restore before rebasing");
+        }
+
+        let upstream_ancestors = self.ancestors(&upstream_commit)?;
+        let mut todo = Vec::new();
+        let mut cursor = old_tip.clone();
+        while !upstream_ancestors.contains(&cursor) {
+            let commit = self.read_commit(&cursor)?;
+            if commit.parents.len() > 1 {
+                bail!(
+                    "cannot rebase merge commit {}; use merge instead",
+                    &cursor[..12.min(cursor.len())]
+                );
+            }
+            let parent = commit.parents.first().cloned();
+            todo.push((cursor.clone(), commit));
+            match parent {
+                Some(parent) => cursor = parent,
+                None => break,
+            }
+        }
+        todo.reverse();
+
+        let mut current_entries = self.flatten_commit_tree(&upstream_commit)?;
+        let mut steps = Vec::with_capacity(todo.len());
+        for (id, original) in &todo {
+            let base_entries = match original.parents.first() {
+                Some(parent) => self.flatten_commit_tree(parent)?,
+                None => BTreeMap::new(),
+            };
+            let theirs = self.flatten_commit_tree(id)?;
+            let (merged, conflicts) = merge_entry_maps(&base_entries, &current_entries, &theirs);
+            if !conflicts.is_empty() {
+                return Ok(RebaseOutcome::Conflict {
+                    commit: id.clone(),
+                    paths: conflicts,
+                });
+            }
+            steps.push((original.clone(), merged.clone()));
+            current_entries = merged;
+        }
+
+        self.ensure_clean_checkout(&current_entries)?;
+
+        let mut new_parent = upstream_commit;
+        for (original, entries) in &steps {
+            let tree = self.build_tree_from_entries(entries)?;
+            let commit = Commit {
+                tree,
+                parents: vec![new_parent.clone()],
+                author: original.author.clone(),
+                message: original.message.clone(),
+                timestamp: original.timestamp,
+            };
+            new_parent = self.write_json_object(ObjectKind::Commit, &commit)?;
+        }
+
+        self.checkout_entries(&current_entries)?;
+        self.state.index = current_entries;
+        self.state.branches.insert(head_branch, new_parent.clone());
+        self.save_state()?;
+        Ok(RebaseOutcome::Rebased {
+            commit: new_parent,
+            commits_replayed: steps.len(),
+        })
     }
 
     /// Verify every object in the local store and all refs/index pointers.
@@ -1343,6 +1435,38 @@ impl Repository {
             pull_requests: self.state.pull_requests.len(),
         })
     }
+}
+
+fn merge_entry_maps(
+    base_entries: &BTreeMap<String, IndexEntry>,
+    ours: &BTreeMap<String, IndexEntry>,
+    theirs: &BTreeMap<String, IndexEntry>,
+) -> (BTreeMap<String, IndexEntry>, Vec<String>) {
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    paths.extend(base_entries.keys().cloned());
+    paths.extend(ours.keys().cloned());
+    paths.extend(theirs.keys().cloned());
+    let mut merged = BTreeMap::new();
+    let mut conflicts = Vec::new();
+    for path in paths {
+        let b = base_entries.get(&path);
+        let o = ours.get(&path);
+        let t = theirs.get(&path);
+        let chosen: Option<IndexEntry> = if o == t {
+            o.cloned()
+        } else if o == b {
+            t.cloned()
+        } else if t == b {
+            o.cloned()
+        } else {
+            conflicts.push(path.clone());
+            None
+        };
+        if let Some(entry) = chosen {
+            merged.insert(path, entry);
+        }
+    }
+    (merged, conflicts)
 }
 
 #[derive(Clone, Debug)]

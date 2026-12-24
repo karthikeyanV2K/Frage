@@ -11,7 +11,8 @@ use frage::remote::{
     push_repository_with_options, recover_card, CardCheckReport, SyncOptions,
 };
 use frage::repository::{
-    render_diff, validate_ref_name, MergeOutcome, Repository, LOCAL_DIR_NAME, STATE_FILE_NAME,
+    render_diff, validate_ref_name, MergeOutcome, RebaseOutcome, Repository, LOCAL_DIR_NAME,
+    STATE_FILE_NAME,
 };
 use frage::session::{self, DEFAULT_SESSION_TTL_SECONDS};
 use frage::store::CardStore;
@@ -117,6 +118,10 @@ enum Command {
         source: String,
         #[arg(long)]
         target: Option<String>,
+    },
+    /// Replay the current branch onto another branch, tag or commit.
+    Rebase {
+        upstream: String,
     },
     /// Manage card remotes.
     Remote {
@@ -268,6 +273,7 @@ fn run() -> Result<()> {
         Command::Merge { source, target } => {
             cmd_merge(repository.as_deref(), &source, target.as_deref())
         }
+        Command::Rebase { upstream } => cmd_rebase(repository.as_deref(), &upstream),
         Command::Remote { action } => cmd_remote(repository.as_deref(), action),
         Command::Push {
             remote,
@@ -797,6 +803,37 @@ fn cmd_merge(repository: Option<&Path>, source: &str, target: Option<&str>) -> R
         }
         MergeOutcome::Conflict { paths } => {
             bail!("merge conflicts: {}", paths.join(", "))
+        }
+    }
+    Ok(())
+}
+
+fn cmd_rebase(repository: Option<&Path>, upstream: &str) -> Result<()> {
+    let mut repo = open_local(repository)?;
+    match repo.rebase_onto(upstream)? {
+        RebaseOutcome::UpToDate => println!("Already up to date."),
+        RebaseOutcome::FastForward { commit } => {
+            println!(
+                "Fast-forward {} to {}",
+                repo.state.head,
+                &commit[..12.min(commit.len())]
+            );
+        }
+        RebaseOutcome::Rebased {
+            commit,
+            commits_replayed,
+        } => {
+            println!(
+                "Rebased {commits_replayed} commit(s) onto {upstream}: {}",
+                &commit[..12.min(commit.len())]
+            );
+        }
+        RebaseOutcome::Conflict { commit, paths } => {
+            bail!(
+                "rebase conflict applying commit {}: {}",
+                &commit[..12.min(commit.len())],
+                paths.join(", ")
+            )
         }
     }
     Ok(())

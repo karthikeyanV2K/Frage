@@ -30,7 +30,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] `frage tag` list / create / delete
 - [x] `frage restore`
 - [x] `frage merge` (fast-forward + file-level three-way merge, conflict report, clean-tree guard)
-- [~] `frage rebase` — not implemented; documented limitation in README (use merge or recreate branch)
+- [x] `frage rebase <upstream>` (linear file-level three-way replay, fast-forward/up-to-date, atomic conflict/dirty/merge-commit guards, tested)
 
 ## 2. Card remote (GitHub-style central repository)
 
@@ -89,15 +89,14 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 ## 7. Verification
 
 - [x] Tests for crypto, TOTP, session, objects, trees, merge (unit tests for TOTP/session/web transport + integration tests for crypto/object/tree/merge paths)
-- [x] Integration tests for local workflow, clone, push, pull, PR, recovery, divergence, corruption fallback and web UI
-- [x] `cargo test` passes (9 library unit tests + 7 foundation + 11 workflow + 2 web + 2 CLI end-to-end = 31 tests)
+- [x] Integration tests for local workflow (including linear rebase), clone, push, pull, PR, recovery, divergence, corruption fallback and web UI
+- [x] `cargo test` passes (9 library unit tests + 7 foundation + 13 workflow + 2 web + 3 CLI end-to-end = 34 tests)
 - [x] `cargo clippy --all-targets` clean
 - [x] README updated with working command reference, storage/data model, security notes and limitations
 
 ## 8. Deferred (not in v0.1 checklist)
 
-- [ ] `frage rebase`
-- [ ] Divergent-branch reconciliation (diverged branches are currently refused)
+- [ ] Divergent-branch reconciliation (diverged branches are currently refused; also no force-push after rebasing a pushed branch)
 - [ ] Raw-device storage backend with explicit destructive safeguards
 - [ ] Device enrollment (per-PC keys approved by existing device + admin TOTP)
 - [ ] Recovery codes, passphrase change, key rotation
