@@ -1,0 +1,31 @@
+[package]
+name = "frage"
+version = "0.1.0"
+edition = "2021"
+description = "Frage — local GitHub-style encrypted repository on removable storage"
+license = "MIT"
+
+[lib]
+name = "frage"
+path = "src/lib.rs"
+
+[[bin]]
+name = "frage"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+blake3 = "1"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
+data-encoding = "2"
+hmac = "0.12"
+rand = "0.8"
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+similar = "2"
+thiserror = "1"
+zeroize = { version = "1", features = ["derive"] }

@@ -1,0 +1,1606 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use frage::crypto::KdfConfig;
+use frage::remote::{
+    check_card, clone_repository, compact_card, pull_repository, pull_repository_with_options,
+    push_repository, recover_card, CardRemote, SyncOptions,
+};
+use frage::repository::{MergeOutcome, ObjectKind, PullRequestState, Repository};
+use frage::store::CardStore;
+use frage::totp;
+use frage::util::{now_unix, random_hex};
+
+const PASSPHRASE: &str = "correct horse battery staple 42";
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("frage-workflow-{name}-{}", random_hex(8)));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn init_card(card: &TempDir, secret: &[u8; totp::SECRET_LEN]) -> PathBuf {
+    let store =
+        CardStore::initialize(&card.path, PASSPHRASE, secret, KdfConfig::for_tests()).unwrap();
+    store.repo_dir
+}
+
+fn init_local(root: &TempDir, secret: &[u8; totp::SECRET_LEN]) -> Repository {
+    Repository::initialize_local(&root.path, PASSPHRASE, secret, KdfConfig::for_tests()).unwrap()
+}
+
+fn code(secret: &[u8; totp::SECRET_LEN]) -> String {
+    totp::code_at(secret, now_unix()).unwrap()
+}
+
+fn open_local(root: &TempDir, secret: &[u8; totp::SECRET_LEN]) -> Repository {
+    Repository::open(&root.path, PASSPHRASE, &code(secret), now_unix()).unwrap()
+}
+
+fn write(root: &Path, rel: &str, content: &str) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(full, content).unwrap();
+}
+
+fn read(root: &Path, rel: &str) -> String {
+    fs::read_to_string(root.join(rel)).unwrap()
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        if !dir.is_dir() {
+            return;
+        }
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn restore_tree(root: &Path, snapshot: &BTreeMap<String, Vec<u8>>) {
+    if root.exists() {
+        fs::remove_dir_all(root).unwrap();
+    }
+    fs::create_dir_all(root).unwrap();
+    for (rel, bytes) in snapshot {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(full, bytes).unwrap();
+    }
+}
+
+#[test]
+fn local_workflow_branches_merge_tags_and_pull_requests() {
+    let root = TempDir::new("local-workflow");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+
+    write(&root.path, "a.txt", "one\n");
+    write(&root.path, "sub/b.txt", "bee\n");
+
+    let status = repo.status().unwrap();
+    assert_eq!(status.untracked.len(), 2);
+    assert!(status.staged.is_empty());
+
+    assert_eq!(repo.add_paths(&[".".to_string()]).unwrap(), 2);
+    let status = repo.status().unwrap();
+    assert_eq!(status.staged.len(), 2);
+    assert!(status.untracked.is_empty());
+
+    let first = repo.commit("first commit", "tester").unwrap();
+    assert!(repo.status().unwrap().staged.is_empty());
+    assert!(repo.status().unwrap().unstaged.is_empty());
+    assert!(repo.status().unwrap().untracked.is_empty());
+
+    let log = repo.history(None, false, 10).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].id, first);
+    assert_eq!(repo.show("HEAD").unwrap().0, first);
+    assert_eq!(repo.resolve_commit(&first[..8]).unwrap(), first);
+
+    // Modify, diff, revert, then recommit.
+    write(&root.path, "a.txt", "one\ntwo\n");
+    let working = repo.diff_working().unwrap();
+    assert_eq!(working.len(), 1);
+    assert_eq!(working[0].path, "a.txt");
+    assert!(frage::repository::render_diff(&working).contains("+two"));
+
+    repo.restore_paths(&["a.txt".to_string()]).unwrap();
+    assert_eq!(read(&root.path, "a.txt"), "one\n");
+    assert!(repo.diff_working().unwrap().is_empty());
+
+    write(&root.path, "a.txt", "one\ntwo\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    let second = repo.commit("second commit", "tester").unwrap();
+    assert_ne!(first, second);
+    let diffs = repo.diff_snapshots(&first, &second).unwrap();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "a.txt");
+
+    // Deletion staging.
+    write(&root.path, "delete-me.txt", "bye\n");
+    repo.add_paths(&["delete-me.txt".to_string()]).unwrap();
+    let with_delete = repo.commit("add delete-me", "tester").unwrap();
+    fs::remove_file(root.path.join("delete-me.txt")).unwrap();
+    let status = repo.status().unwrap();
+    assert_eq!(status.unstaged.len(), 1);
+    assert_eq!(status.unstaged[0].status, "deleted");
+    repo.add_paths(&["delete-me.txt".to_string()]).unwrap();
+    let status = repo.status().unwrap();
+    assert_eq!(status.staged.len(), 1);
+    assert_eq!(status.staged[0].status, "deleted");
+    let third = repo.commit("delete it", "tester").unwrap();
+    assert_ne!(with_delete, third);
+
+    // Branch + non-conflicting three-way merge.
+    repo.create_branch("feature", None).unwrap();
+    repo.switch_branch("feature").unwrap();
+    assert_eq!(repo.state.head, "feature");
+    write(&root.path, "sub/b.txt", "bee\nfeature\n");
+    repo.add_paths(&["sub/b.txt".to_string()]).unwrap();
+    let feature_commit = repo.commit("feature work", "tester").unwrap();
+
+    repo.switch_branch("main").unwrap();
+    write(&root.path, "a.txt", "main\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    let main_commit = repo.commit("main work", "tester").unwrap();
+
+    match repo
+        .merge_branches("feature", "main", "tester", "merge feature")
+        .unwrap()
+    {
+        MergeOutcome::Merged { commit } => {
+            assert_eq!(repo.state.branches.get("main").unwrap(), &commit);
+            let merge = repo.read_commit(&commit).unwrap();
+            assert_eq!(
+                merge.parents,
+                vec![main_commit.clone(), feature_commit.clone()]
+            );
+        }
+        other => panic!("expected three-way merge, got {other:?}"),
+    }
+    assert_eq!(read(&root.path, "a.txt"), "main\n");
+    assert_eq!(read(&root.path, "sub/b.txt"), "bee\nfeature\n");
+
+    // Fast-forward merge.
+    repo.create_branch("ff", None).unwrap();
+    repo.switch_branch("ff").unwrap();
+    write(&root.path, "ff.txt", "fast\n");
+    repo.add_paths(&["ff.txt".to_string()]).unwrap();
+    let ff_commit = repo.commit("ff work", "tester").unwrap();
+    repo.switch_branch("main").unwrap();
+    match repo
+        .merge_branches("ff", "main", "tester", "merge ff")
+        .unwrap()
+    {
+        MergeOutcome::FastForward { commit } => assert_eq!(commit, ff_commit),
+        other => panic!("expected fast-forward, got {other:?}"),
+    }
+    assert_eq!(read(&root.path, "ff.txt"), "fast\n");
+
+    // Conflicting merge leaves the target branch unchanged.
+    repo.create_branch("conflict", None).unwrap();
+    repo.switch_branch("conflict").unwrap();
+    write(&root.path, "a.txt", "conflict\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    repo.commit("conflict change", "tester").unwrap();
+    repo.switch_branch("main").unwrap();
+    write(&root.path, "a.txt", "main changed\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    repo.commit("main change", "tester").unwrap();
+    let before = repo.state.branches.get("main").cloned().unwrap();
+    match repo
+        .merge_branches("conflict", "main", "tester", "merge conflict")
+        .unwrap()
+    {
+        MergeOutcome::Conflict { paths } => assert_eq!(paths, vec!["a.txt".to_string()]),
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    assert_eq!(repo.state.branches.get("main").unwrap(), &before);
+    assert_eq!(read(&root.path, "a.txt"), "main changed\n");
+
+    // Tags.
+    let head = repo.head_commit().unwrap();
+    repo.create_tag("v1", None).unwrap();
+    assert_eq!(repo.state.tags.get("v1"), Some(&head));
+    assert!(repo.create_tag("v1", None).is_err());
+    repo.delete_tag("v1").unwrap();
+    assert!(repo.state.tags.is_empty());
+
+    // Pull request lifecycle.
+    repo.create_branch("pr-branch", None).unwrap();
+    repo.switch_branch("pr-branch").unwrap();
+    write(&root.path, "pr.txt", "pull request\n");
+    repo.add_paths(&["pr.txt".to_string()]).unwrap();
+    repo.commit("pr work", "tester").unwrap();
+    repo.switch_branch("main").unwrap();
+    let main_before_pr = repo.head_commit().unwrap();
+
+    let pr = repo
+        .pull_request_create("pr-branch", "main", "Add pr.txt", "body", "alice")
+        .unwrap();
+    assert_eq!(pr.id, 1);
+    assert_eq!(pr.revision, 1);
+    repo.pull_request_comment(pr.id, "bob", "looks good")
+        .unwrap();
+    repo.pull_request_review(pr.id, "bob", "approve", "ship it")
+        .unwrap();
+    let stored = repo.pull_request_get(pr.id).unwrap().clone();
+    assert_eq!(stored.revision, 3);
+    assert_eq!(stored.comments.len(), 1);
+    assert_eq!(stored.reviews.len(), 1);
+    assert_eq!(stored.reviews[0].verdict, "approved");
+
+    let merged = repo.pull_request_merge(pr.id, "alice").unwrap();
+    assert_eq!(merged.state, PullRequestState::Merged);
+    assert!(merged.merge_commit.is_some());
+    assert_ne!(repo.state.branches.get("main"), Some(&main_before_pr));
+    assert_eq!(read(&root.path, "pr.txt"), "pull request\n");
+    assert!(repo.pull_request_comment(pr.id, "bob", "late").is_err());
+
+    let pr2 = repo
+        .pull_request_create("ff", "main", "Close me", "", "alice")
+        .unwrap();
+    repo.pull_request_close(pr2.id).unwrap();
+    assert_eq!(
+        repo.pull_request_get(pr2.id).unwrap().state,
+        PullRequestState::Closed
+    );
+
+    let report = repo.check_local().unwrap();
+    assert!(report.objects_checked > 0);
+    assert_eq!(report.branches_checked, repo.state.branches.len());
+    assert_eq!(report.pull_requests, 2);
+
+    // Local state (including PR metadata) is encrypted, not plaintext JSON.
+    let state_file_text = fs::read_to_string(root.path.join(".frage").join("STATE.FRAGE")).unwrap();
+    assert!(state_file_text.contains("local-state"));
+    assert!(!state_file_text.contains("Add pr.txt"));
+    assert!(!state_file_text.contains("pr-branch"));
+
+    // Reopen from disk and confirm persisted state.
+    let reopened = open_local(&root, &secret);
+    assert_eq!(reopened.state, repo.state);
+    assert!(reopened.status().unwrap().staged.is_empty());
+
+    // A tampered state file fails authentication rather than being parsed.
+    fs::write(root.path.join(".frage").join("STATE.FRAGE"), b"tampered").unwrap();
+    assert!(Repository::open(&root.path, PASSPHRASE, &code(&secret), now_unix()).is_err());
+}
+
+#[test]
+fn clone_push_pull_and_pr_sync_round_trip() {
+    let card = TempDir::new("card-sync");
+    let pc1 = TempDir::new("pc1");
+    let pc2 = TempDir::new("pc2");
+    let secret = totp::generate_secret();
+    let _card_repo = init_card(&card, &secret);
+
+    // Empty card clone.
+    let clone1 = clone_repository(
+        &card.path,
+        &pc1.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(clone1.objects_fetched, 0);
+    assert_eq!(clone1.generation, 1);
+    let mut repo1 = clone1.repository;
+    assert_eq!(repo1.state.head, "main");
+    assert!(repo1.state.branches.is_empty());
+    assert!(repo1.state.remotes.contains_key("sd"));
+
+    // First commit, branch, tag and PR on PC1.
+    write(&pc1.path, "main.txt", "main one\n");
+    repo1.add_paths(&[".".to_string()]).unwrap();
+    let c1 = repo1.commit("pc1 first", "alice").unwrap();
+    repo1.create_branch("feature", None).unwrap();
+    repo1.switch_branch("feature").unwrap();
+    write(&pc1.path, "feature.txt", "feature one\n");
+    repo1.add_paths(&["feature.txt".to_string()]).unwrap();
+    repo1.commit("feature work", "alice").unwrap();
+    repo1.switch_branch("main").unwrap();
+    let pr1 = repo1
+        .pull_request_create("feature", "main", "Feature PR", "desc", "alice")
+        .unwrap();
+    repo1.create_tag("v1", None).unwrap();
+
+    let push1 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push1.generation, clone1.generation + 1);
+    assert!(push1.objects_pushed >= 4);
+    assert!(push1.segments_written >= 1);
+    assert_eq!(push1.branches_updated, 2);
+    assert_eq!(push1.pull_requests_updated, 1);
+
+    let card_view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(card_view.metadata.generation, push1.generation);
+    assert_eq!(card_view.metadata.branches.get("main"), Some(&c1));
+    assert_eq!(card_view.metadata.pull_requests.len(), 1);
+    assert_eq!(card_view.metadata.tags.len(), 1);
+    let card_object_count = card_view.metadata.objects.len();
+    drop(card_view);
+
+    let check1 = check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(check1.generation, push1.generation);
+    assert_eq!(check1.objects_checked, card_object_count);
+    assert_eq!(check1.key_envelope_copies_checked, 2);
+    assert_eq!(check1.superblock_copies_checked, 2);
+    assert_eq!(check1.metadata_copies_checked, 2);
+
+    // PC2 clones the card and sees the branch, PR and tag.
+    let clone2 = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(clone2.generation, push1.generation);
+    assert_eq!(clone2.objects_fetched, check1.objects_checked);
+    let mut repo2 = clone2.repository;
+    assert_eq!(read(&pc2.path, "main.txt"), "main one\n");
+    assert_eq!(repo2.state.branches.get("main"), Some(&c1));
+    assert!(repo2.state.branches.contains_key("feature"));
+    assert_eq!(repo2.state.tags.get("v1"), Some(&c1));
+    assert_eq!(repo2.state.pull_requests.len(), 1);
+    assert_eq!(repo2.state.pull_requests[0].id, pr1.id);
+
+    // PC2 commits on main and pushes.
+    write(&pc2.path, "pc2.txt", "from pc2\n");
+    repo2.add_paths(&["pc2.txt".to_string()]).unwrap();
+    let c2 = repo2.commit("pc2 change", "bob").unwrap();
+    let push2 = push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push2.generation, push1.generation + 1);
+    assert_eq!(push2.branches_updated, 1);
+    assert_eq!(push2.pull_requests_updated, 0);
+    assert!(push2.objects_pushed >= 2);
+
+    // PC1 pulls the fast-forward and materializes PC2's file.
+    let pull1 = pull_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(pull1.generation, push2.generation);
+    assert_eq!(pull1.objects_fetched, push2.objects_pushed);
+    assert_eq!(pull1.branches_updated, 1);
+    assert_eq!(repo1.state.branches.get("main"), Some(&c2));
+    assert_eq!(read(&pc1.path, "pc2.txt"), "from pc2\n");
+
+    // PR revision sync: PC1 comments and pushes; PC2 pulls the comment.
+    repo1
+        .pull_request_comment(pr1.id, "alice", "first comment")
+        .unwrap();
+    let push3 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push3.objects_pushed, 0);
+    assert_eq!(push3.segments_written, 0);
+    assert_eq!(push3.pull_requests_updated, 1);
+    assert_eq!(push3.generation, push2.generation + 1);
+
+    let pull2 = pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(pull2.generation, push3.generation);
+    assert_eq!(pull2.objects_fetched, 0);
+    assert_eq!(pull2.pull_requests_updated, 1);
+    let synced_pr = repo2.pull_request_get(pr1.id).unwrap();
+    assert_eq!(synced_pr.comments.len(), 1);
+    assert_eq!(synced_pr.comments[0].body, "first comment");
+    assert_eq!(synced_pr.revision, pr1.revision + 1);
+}
+
+#[test]
+fn recovery_from_corrupt_newest_metadata_and_copy_fallback() {
+    let card = TempDir::new("recovery");
+    let pc = TempDir::new("recovery-pc");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+
+    let clone =
+        clone_repository(&card.path, &pc.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    let mut repo = clone.repository;
+
+    write(&pc.path, "one.txt", "one\n");
+    repo.add_paths(&[".".to_string()]).unwrap();
+    repo.commit("one", "alice").unwrap();
+    let push1 = push_repository(
+        &mut repo,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    let gen1 = push1.generation;
+    assert_eq!(gen1, 2);
+
+    write(&pc.path, "two.txt", "two\n");
+    repo.add_paths(&["two.txt".to_string()]).unwrap();
+    repo.commit("two", "alice").unwrap();
+    let push2 = push_repository(
+        &mut repo,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    let gen2 = push2.generation;
+    assert_eq!(gen2, 3);
+
+    let gen1_log = card_repo
+        .join("METADATA_LOG")
+        .join(format!("{gen1:08}.FRAGE"));
+    let gen1_mirror = card_repo
+        .join("METADATA_MIRROR")
+        .join(format!("{gen1:08}.FRAGE"));
+    let gen2_log = card_repo
+        .join("METADATA_LOG")
+        .join(format!("{gen2:08}.FRAGE"));
+    let gen2_mirror = card_repo
+        .join("METADATA_MIRROR")
+        .join(format!("{gen2:08}.FRAGE"));
+    let original_gen1_log = fs::read(&gen1_log).unwrap();
+    let original_gen1_mirror = fs::read(&gen1_mirror).unwrap();
+    assert_eq!(original_gen1_log, original_gen1_mirror);
+
+    // Corrupt BOTH copies of the newest metadata generation.
+    fs::write(&gen2_log, b"corrupt log").unwrap();
+    fs::write(&gen2_mirror, b"corrupt mirror").unwrap();
+
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_err());
+    assert!(CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_err());
+
+    let recovered = recover_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(recovered.generation, gen1);
+    assert!(recovered.metadata_repaired);
+    assert!(recovered.superblocks_repaired);
+
+    let reopened = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(reopened.metadata.generation, gen1);
+    assert!(!reopened.metadata.branches.is_empty());
+    let check = check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(check.generation, gen1);
+    assert!(check.objects_checked >= 3);
+    assert_eq!(fs::read(&gen1_log).unwrap(), original_gen1_log);
+    assert_eq!(fs::read(&gen1_mirror).unwrap(), original_gen1_mirror);
+
+    // A single corrupt metadata mirror copy is tolerated for open, rejected by
+    // strict check, and repaired by recovery.
+    fs::write(&gen1_mirror, b"broken mirror").unwrap();
+    let fallback = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(fallback.metadata.generation, gen1);
+    drop(fallback);
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_err());
+    let repaired = recover_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(repaired.generation, gen1);
+    assert!(repaired.metadata_repaired);
+    assert_eq!(fs::read(&gen1_mirror).unwrap(), original_gen1_mirror);
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_ok());
+
+    // A single corrupt superblock slot is tolerated for open, rejected by
+    // strict check, and repaired by recovery.
+    let sb_b = card_repo.join("SUPERBLOCK_B.FRAGE");
+    fs::write(&sb_b, b"torn superblock").unwrap();
+    let fallback = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(fallback.metadata.generation, gen1);
+    drop(fallback);
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_err());
+    let repaired = recover_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(repaired.generation, gen1);
+    assert!(repaired.superblocks_repaired);
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_ok());
+
+    // A single corrupt key-envelope copy is tolerated for open, rejected by
+    // strict check, and repaired by recovery.
+    let key_a = card_repo.join("ENCRYPTION_KEY_A.FRAGE");
+    let key_b = card_repo.join("ENCRYPTION_KEY_B.FRAGE");
+    fs::write(&key_a, b"corrupt key copy").unwrap();
+    let fallback = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(fallback.metadata.generation, gen1);
+    drop(fallback);
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_err());
+    let repaired = recover_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(repaired.generation, gen1);
+    assert!(repaired.key_envelopes_repaired);
+    assert_eq!(fs::read(&key_a).unwrap(), fs::read(&key_b).unwrap());
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_ok());
+
+    // Tampered object data must be detected by check.
+    let segments_dir = card_repo.join("CONTENT_SEGMENTS");
+    let segment = fs::read_dir(&segments_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .next()
+        .unwrap();
+    let mut bytes = fs::read(&segment).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] = if bytes[last] == b'}' { b']' } else { b'}' };
+    fs::write(&segment, &bytes).unwrap();
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_err());
+}
+
+#[test]
+fn divergent_push_is_rejected_without_modifying_card() {
+    let card = TempDir::new("divergent");
+    let pc1 = TempDir::new("divergent-pc1");
+    let pc2 = TempDir::new("divergent-pc2");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+
+    let mut repo1 = clone_repository(
+        &card.path,
+        &pc1.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+    let mut repo2 = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+
+    write(&pc1.path, "f1.txt", "f1\n");
+    repo1.add_paths(&[".".to_string()]).unwrap();
+    repo1.commit("f1", "alice").unwrap();
+    let p1 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(p1.generation, 2);
+
+    // PC2 fast-forwards to PC1's commit.
+    let pull = pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(pull.branches_updated, 1);
+    assert_eq!(read(&pc2.path, "f1.txt"), "f1\n");
+
+    // PC1 makes a local commit without pushing.
+    write(&pc1.path, "local.txt", "local\n");
+    repo1.add_paths(&["local.txt".to_string()]).unwrap();
+    let local_commit = repo1.commit("local only", "alice").unwrap();
+
+    // PC2 pushes a different commit first.
+    write(&pc2.path, "remote.txt", "remote\n");
+    repo2.add_paths(&["remote.txt".to_string()]).unwrap();
+    let remote_commit = repo2.commit("remote win", "bob").unwrap();
+    let p2 = push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(p2.generation, 3);
+
+    let card_before = snapshot_tree(&card_repo);
+    let err = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot be pushed") || format!("{err:#}").contains("pull"));
+    let card_after = snapshot_tree(&card_repo);
+    assert_eq!(card_before, card_after, "failed push must not modify card");
+
+    // Pull detects divergence and leaves local refs and worktree unchanged.
+    let local_before = repo1.state.branches.get("main").cloned().unwrap();
+    assert_eq!(local_before, local_commit);
+    assert!(pull_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix()
+    )
+    .is_err());
+    assert_eq!(repo1.state.branches.get("main"), Some(&local_commit));
+    assert_eq!(read(&pc1.path, "local.txt"), "local\n");
+    assert!(!pc1.path.join("remote.txt").exists());
+    assert_eq!(snapshot_tree(&card_repo), card_after);
+
+    // Card still points at PC2's commit.
+    let card_view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(
+        card_view.metadata.branches.get("main"),
+        Some(&remote_commit)
+    );
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_ok());
+}
+
+#[test]
+fn concurrent_pr_edits_are_rejected_by_revision_check() {
+    let card = TempDir::new("pr-conflict");
+    let pc1 = TempDir::new("pr-conflict-pc1");
+    let pc2 = TempDir::new("pr-conflict-pc2");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+
+    let mut repo1 = clone_repository(
+        &card.path,
+        &pc1.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+
+    write(&pc1.path, "base.txt", "base\n");
+    repo1.add_paths(&[".".to_string()]).unwrap();
+    repo1.commit("base", "alice").unwrap();
+    repo1.create_branch("topic", None).unwrap();
+    repo1.switch_branch("topic").unwrap();
+    write(&pc1.path, "topic.txt", "topic\n");
+    repo1.add_paths(&["topic.txt".to_string()]).unwrap();
+    repo1.commit("topic", "alice").unwrap();
+    repo1.switch_branch("main").unwrap();
+    let pr = repo1
+        .pull_request_create("topic", "main", "Topic", "", "alice")
+        .unwrap();
+    push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+
+    let mut repo2 = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+    assert_eq!(repo2.pull_request_get(pr.id).unwrap().revision, 1);
+
+    // Both PCs comment, producing different content at the same revision.
+    repo1
+        .pull_request_comment(pr.id, "alice", "from pc1")
+        .unwrap();
+    repo2
+        .pull_request_comment(pr.id, "bob", "from pc2")
+        .unwrap();
+    push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+
+    let card_before = snapshot_tree(&card_repo);
+    let err = push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("conflicts") || format!("{err:#}").contains("pull first"));
+    assert_eq!(snapshot_tree(&card_repo), card_before);
+
+    let err = pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("conflicts"));
+
+    // Card PR still has PC1's comment.
+    let card_view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    let card_pr = card_view
+        .metadata
+        .pull_requests
+        .iter()
+        .find(|p| p.id == pr.id)
+        .unwrap();
+    assert_eq!(card_pr.comments.len(), 1);
+    assert_eq!(card_pr.comments[0].body, "from pc1");
+}
+
+#[test]
+fn rollback_to_older_card_generation_is_rejected_until_accepted() {
+    let card = TempDir::new("rollback");
+    let pc1 = TempDir::new("rollback-pc1");
+    let pc2 = TempDir::new("rollback-pc2");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+
+    let mut repo1 = clone_repository(
+        &card.path,
+        &pc1.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+
+    write(&pc1.path, "one.txt", "one\n");
+    repo1.add_paths(&["one.txt".to_string()]).unwrap();
+    repo1.commit("one", "alice").unwrap();
+    let push2 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push2.generation, 2);
+    let backup_gen2 = snapshot_tree(&card_repo);
+
+    write(&pc1.path, "two.txt", "two\n");
+    repo1.add_paths(&["two.txt".to_string()]).unwrap();
+    repo1.commit("two", "alice").unwrap();
+    let push3 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push3.generation, 3);
+
+    // PC2 clones at generation 3, so its rollback baseline is 3.
+    let mut repo2 = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+    assert_eq!(repo2.state.remote_generations.values().next(), Some(&3));
+
+    // Simulate the card rolling back to the older generation 2 snapshot.
+    restore_tree(&card_repo, &backup_gen2);
+    let rolled_back = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(rolled_back.metadata.generation, 2);
+    drop(rolled_back);
+
+    let state_before = repo2.state.clone();
+    let err = pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("rollback"));
+    assert_eq!(repo2.state, state_before);
+
+    let card_before = snapshot_tree(&card_repo);
+    let err = push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("rollback"));
+    assert_eq!(snapshot_tree(&card_repo), card_before);
+
+    // Accepting the rollback resets the baseline to generation 2.
+    let pull = pull_repository_with_options(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+        SyncOptions {
+            accept_rollback: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(pull.generation, 2);
+    assert_eq!(repo2.state.remote_generations.values().next(), Some(&2));
+
+    // PC2 is ahead of the rolled-back card, so a normal push is allowed and
+    // republishes generation 3.
+    let push = push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push.generation, 3);
+    assert_eq!(repo2.state.remote_generations.values().next(), Some(&3));
+}
+
+#[test]
+fn branch_and_tag_deletions_propagate_and_can_be_recreated() {
+    let card = TempDir::new("deletions");
+    let pc1 = TempDir::new("deletions-pc1");
+    let pc2 = TempDir::new("deletions-pc2");
+    let secret = totp::generate_secret();
+    let _card_repo = init_card(&card, &secret);
+
+    let mut repo1 = clone_repository(
+        &card.path,
+        &pc1.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+    write(&pc1.path, "base.txt", "base\n");
+    repo1.add_paths(&["base.txt".to_string()]).unwrap();
+    let base_commit = repo1.commit("base", "alice").unwrap();
+    repo1.create_branch("feature", None).unwrap();
+    repo1.switch_branch("feature").unwrap();
+    write(&pc1.path, "feature.txt", "feature\n");
+    repo1.add_paths(&["feature.txt".to_string()]).unwrap();
+    let feature_commit = repo1.commit("feature work", "alice").unwrap();
+    repo1.switch_branch("main").unwrap();
+    assert_eq!(repo1.create_tag("v1", None).unwrap(), base_commit);
+
+    let push2 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push2.generation, 2);
+    assert_eq!(push2.branches_deleted, 0);
+    assert_eq!(push2.tags_deleted, 0);
+
+    let mut repo2 = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+    assert_eq!(repo2.state.branches.get("feature"), Some(&feature_commit));
+    assert_eq!(repo2.state.tags.get("v1"), Some(&base_commit));
+    repo2.switch_branch("feature").unwrap();
+    assert_eq!(read(&pc2.path, "feature.txt"), "feature\n");
+
+    // PC1 deletes both refs; the deletions are queued locally.
+    repo1.delete_branch("feature").unwrap();
+    repo1.delete_tag("v1").unwrap();
+    assert_eq!(
+        repo1.state.deleted_branches.get("feature").unwrap().commit,
+        feature_commit
+    );
+    assert_eq!(
+        repo1.state.deleted_tags.get("v1").unwrap().commit,
+        base_commit
+    );
+
+    let push3 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push3.generation, 3);
+    assert_eq!(push3.branches_deleted, 1);
+    assert_eq!(push3.tags_deleted, 1);
+    assert!(repo1.state.deleted_branches.is_empty());
+    assert!(repo1.state.deleted_tags.is_empty());
+
+    let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert!(!view.metadata.branches.contains_key("feature"));
+    assert!(!view.metadata.tags.contains_key("v1"));
+    assert_eq!(
+        view.metadata
+            .deleted_branches
+            .get("feature")
+            .unwrap()
+            .commit,
+        feature_commit
+    );
+    assert_eq!(
+        view.metadata.deleted_tags.get("v1").unwrap().commit,
+        base_commit
+    );
+    drop(view);
+
+    // PC2 cannot pull while checked out on a branch deleted on the card.
+    let state_before = repo2.state.clone();
+    let err = pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("current branch 'feature' was deleted"));
+    assert_eq!(repo2.state, state_before);
+
+    repo2.switch_branch("main").unwrap();
+    let pull = pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(pull.generation, 3);
+    assert_eq!(pull.branches_deleted, 1);
+    assert_eq!(pull.tags_deleted, 1);
+    assert!(!repo2.state.branches.contains_key("feature"));
+    assert!(!repo2.state.tags.contains_key("v1"));
+    assert!(repo2.state.deleted_branches.is_empty());
+    assert!(repo2.state.deleted_tags.is_empty());
+
+    // PC2 recreates both refs and pushes; the card tombstones are cleared.
+    repo2.create_branch("feature", None).unwrap();
+    repo2.create_tag("v1", None).unwrap();
+    let push4 = push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push4.generation, 4);
+    assert_eq!(push4.branches_updated, 1);
+    assert_eq!(push4.branches_deleted, 0);
+    assert_eq!(push4.tags_deleted, 0);
+
+    let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(view.metadata.branches.get("feature"), Some(&base_commit));
+    assert_eq!(view.metadata.tags.get("v1"), Some(&base_commit));
+    assert!(view.metadata.deleted_branches.is_empty());
+    assert!(view.metadata.deleted_tags.is_empty());
+    drop(view);
+
+    let pull1 = pull_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(pull1.generation, 4);
+    assert_eq!(repo1.state.branches.get("feature"), Some(&base_commit));
+    assert_eq!(repo1.state.tags.get("v1"), Some(&base_commit));
+}
+
+#[test]
+fn delete_conflicts_are_rejected_and_resolved_by_pull() {
+    let card = TempDir::new("delete-conflict");
+    let pc1 = TempDir::new("delete-conflict-pc1");
+    let pc2 = TempDir::new("delete-conflict-pc2");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+
+    let mut repo1 = clone_repository(
+        &card.path,
+        &pc1.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+    write(&pc1.path, "base.txt", "base\n");
+    repo1.add_paths(&["base.txt".to_string()]).unwrap();
+    let base_commit = repo1.commit("base", "alice").unwrap();
+    repo1.create_branch("feature", None).unwrap();
+    repo1.switch_branch("feature").unwrap();
+    write(&pc1.path, "feature.txt", "feature\n");
+    repo1.add_paths(&["feature.txt".to_string()]).unwrap();
+    let feature_commit = repo1.commit("feature work", "alice").unwrap();
+    repo1.switch_branch("main").unwrap();
+    assert_eq!(repo1.create_tag("v1", None).unwrap(), base_commit);
+
+    let push2 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push2.generation, 2);
+
+    let mut repo2 = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+    // PC2 deletes both refs locally, based on the generation 2 targets.
+    repo2.delete_branch("feature").unwrap();
+    repo2.delete_tag("v1").unwrap();
+    assert_eq!(
+        repo2.state.deleted_tags.get("v1").unwrap().commit,
+        base_commit
+    );
+
+    // PC1 deletes tag v1, then recreates it at a different commit.
+    repo1.delete_tag("v1").unwrap();
+    let push3 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push3.generation, 3);
+    assert_eq!(push3.tags_deleted, 1);
+
+    repo1.create_tag("v1", Some(&feature_commit)).unwrap();
+    let push4 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push4.generation, 4);
+    assert_eq!(push4.tags_deleted, 0);
+
+    let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(view.metadata.tags.get("v1"), Some(&feature_commit));
+    assert!(!view.metadata.deleted_tags.contains_key("v1"));
+    drop(view);
+
+    // PC2's stale deletion conflicts with the recreated tag.
+    let card_before = snapshot_tree(&card_repo);
+    let err = push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("tag 'v1' was deleted locally"));
+    assert_eq!(snapshot_tree(&card_repo), card_before);
+    assert!(repo2.state.deleted_tags.contains_key("v1"));
+    assert!(repo2.state.deleted_branches.contains_key("feature"));
+
+    // Pull resolves both conflicts by restoring the card refs and clearing
+    // the local pending deletions.
+    let pull = pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(pull.generation, 4);
+    assert_eq!(pull.branches_updated, 1);
+    assert_eq!(repo2.state.branches.get("feature"), Some(&feature_commit));
+    assert_eq!(repo2.state.tags.get("v1"), Some(&feature_commit));
+    assert!(repo2.state.deleted_branches.is_empty());
+    assert!(repo2.state.deleted_tags.is_empty());
+
+    // Branch variant: PC2 deletes feature, PC1 advances it, push is rejected.
+    repo2.delete_branch("feature").unwrap();
+    repo1.switch_branch("feature").unwrap();
+    write(&pc1.path, "feature.txt", "feature two\n");
+    repo1.add_paths(&["feature.txt".to_string()]).unwrap();
+    let feature2 = repo1.commit("feature two", "alice").unwrap();
+    repo1.switch_branch("main").unwrap();
+    let push5 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push5.generation, 5);
+
+    let card_before = snapshot_tree(&card_repo);
+    let err = push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("branch 'feature' was deleted locally"));
+    assert_eq!(snapshot_tree(&card_repo), card_before);
+    assert!(repo2.state.deleted_branches.contains_key("feature"));
+
+    let pull = pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(pull.generation, 5);
+    assert_eq!(repo2.state.branches.get("feature"), Some(&feature2));
+    assert!(repo2.state.deleted_branches.is_empty());
+}
+
+#[test]
+fn push_stages_segments_and_cleans_up_on_failure() {
+    let card = TempDir::new("staging");
+    let pc = TempDir::new("staging-pc");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+    let mut repo = clone_repository(&card.path, &pc.path, PASSPHRASE, &code(&secret), now_unix())
+        .unwrap()
+        .repository;
+
+    // A stale partial from an interrupted earlier push must be cleaned up and
+    // its segment id must not be reused for the new segment.
+    let segments_dir = card_repo.join("CONTENT_SEGMENTS");
+    fs::create_dir_all(&segments_dir).unwrap();
+    fs::write(segments_dir.join("00000000.FRAGE.part"), b"stale partial").unwrap();
+
+    write(&pc.path, "a.txt", "a\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    repo.commit("first", "alice").unwrap();
+    let push1 = push_repository(
+        &mut repo,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push1.generation, 2);
+    assert_eq!(push1.segments_written, 1);
+    assert!(segments_dir.join("00000001.FRAGE").is_file());
+    assert!(!segments_dir.join("00000000.FRAGE").exists());
+    let leftover_parts: Vec<String> = fs::read_dir(&segments_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".part"))
+        .collect();
+    assert!(
+        leftover_parts.is_empty(),
+        "unexpected partials: {leftover_parts:?}"
+    );
+
+    // Second commit adds two new blobs. Corrupt the higher-id blob so the
+    // lower-id blob is streamed into a `.part` segment before the push fails.
+    write(&pc.path, "b.txt", "b\n");
+    write(&pc.path, "c.txt", "c\n");
+    repo.add_paths(&["b.txt".to_string(), "c.txt".to_string()])
+        .unwrap();
+    repo.commit("second", "alice").unwrap();
+
+    let card_objects: BTreeSet<String> = {
+        let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        view.metadata.objects.keys().cloned().collect()
+    };
+    let mut new_blob_ids: Vec<String> = repo
+        .list_object_ids()
+        .unwrap()
+        .into_iter()
+        .filter(|id| !card_objects.contains(id))
+        .filter(|id| matches!(repo.read_object(id).unwrap().0, ObjectKind::Blob))
+        .collect();
+    new_blob_ids.sort();
+    assert_eq!(new_blob_ids.len(), 2);
+    let smaller = new_blob_ids[0].clone();
+    let corrupted = new_blob_ids[1].clone();
+    assert!(smaller < corrupted);
+
+    let corrupt_path = pc
+        .path
+        .join(".frage")
+        .join("OBJECTS")
+        .join(&corrupted[..2])
+        .join(format!("{corrupted}.FRAGE"));
+    assert!(corrupt_path.is_file());
+    fs::write(&corrupt_path, b"garbage").unwrap();
+
+    let card_before = snapshot_tree(&card_repo);
+    let err = push_repository(
+        &mut repo,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("decoding object") && message.contains(&corrupted[..8]),
+        "push should fail on the corrupted object: {message}"
+    );
+    assert_eq!(snapshot_tree(&card_repo), card_before);
+    let leftover_parts: Vec<String> = fs::read_dir(&segments_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".part"))
+        .collect();
+    assert!(
+        leftover_parts.is_empty(),
+        "failed push left partials: {leftover_parts:?}"
+    );
+}
+
+#[test]
+fn compaction_rewrites_live_objects_and_removes_old_data() {
+    let card = TempDir::new("compact");
+    let pc1 = TempDir::new("compact-pc1");
+    let pc2 = TempDir::new("compact-pc2");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+
+    let mut repo1 = clone_repository(
+        &card.path,
+        &pc1.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+
+    write(&pc1.path, "base.txt", "base\n");
+    repo1.add_paths(&["base.txt".to_string()]).unwrap();
+    let base_commit = repo1.commit("base", "alice").unwrap();
+    assert_eq!(repo1.create_tag("v1", None).unwrap(), base_commit);
+
+    repo1.create_branch("feature", None).unwrap();
+    repo1.switch_branch("feature").unwrap();
+    write(&pc1.path, "feature.txt", "feature\n");
+    repo1.add_paths(&["feature.txt".to_string()]).unwrap();
+    let feature_commit = repo1.commit("feature work", "alice").unwrap();
+    repo1.switch_branch("main").unwrap();
+
+    // Merge feature into a release branch that will later be deleted, but
+    // whose merge commit is kept alive by the merged PR record.
+    repo1.create_branch("release", Some(&base_commit)).unwrap();
+    let pr = repo1
+        .pull_request_create("feature", "release", "Feature into release", "", "alice")
+        .unwrap();
+    let merged_pr = repo1.pull_request_merge(pr.id, "alice").unwrap();
+    let merge_commit = merged_pr.merge_commit.clone().unwrap();
+    assert_eq!(repo1.state.branches.get("release"), Some(&merge_commit));
+    assert_eq!(repo1.state.head, "main");
+
+    // Scratch history becomes unreachable after its branch is deleted.
+    repo1.create_branch("scratch", None).unwrap();
+    repo1.switch_branch("scratch").unwrap();
+    write(&pc1.path, "scratch.txt", "scratch only\n");
+    repo1.add_paths(&["scratch.txt".to_string()]).unwrap();
+    let scratch_blob = repo1.state.index.get("scratch.txt").unwrap().blob.clone();
+    let scratch_commit = repo1.commit("scratch work", "alice").unwrap();
+    repo1.switch_branch("main").unwrap();
+
+    // Push all branches first, then delete them so the card records tombstones
+    // and still holds the now-unreachable scratch objects.
+    let push1 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push1.generation, 2);
+    assert_eq!(push1.branches_updated, 4);
+
+    repo1.delete_branch("feature").unwrap();
+    repo1.delete_branch("release").unwrap();
+    repo1.delete_branch("scratch").unwrap();
+    let push2 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push2.generation, 3);
+    assert_eq!(push2.branches_deleted, 3);
+    assert_eq!(push2.objects_pushed, 0);
+
+    let before_meta = {
+        let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        assert_eq!(view.metadata.generation, 3);
+        assert_eq!(view.metadata.branches.len(), 1);
+        assert_eq!(view.metadata.branches.get("main"), Some(&base_commit));
+        assert!(view.metadata.deleted_branches.contains_key("feature"));
+        assert!(view.metadata.deleted_branches.contains_key("release"));
+        assert!(view.metadata.deleted_branches.contains_key("scratch"));
+        assert!(view.metadata.objects.contains_key(&scratch_commit));
+        assert!(view.metadata.objects.contains_key(&scratch_blob));
+        view.metadata.clone()
+    };
+
+    // Add a stale partial to make sure compact cleans it and avoids its id.
+    let segments_dir = card_repo.join("CONTENT_SEGMENTS");
+    fs::write(segments_dir.join("00000009.FRAGE.part"), b"stale partial").unwrap();
+
+    let report = compact_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(report.generation, 4);
+    assert_eq!(report.objects_before, before_meta.objects.len());
+    assert_eq!(
+        report.objects_kept,
+        report.objects_before - report.objects_removed
+    );
+    assert!(report.objects_removed >= 3);
+    assert_eq!(report.segments_before, 1);
+    assert_eq!(report.segments_written, 1);
+    assert_eq!(report.segments_removed, 1);
+    assert_eq!(report.stale_partials_removed, 1);
+    assert!(report.metadata_files_removed >= 6);
+
+    {
+        let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        assert_eq!(view.metadata.generation, 4);
+        assert_eq!(view.metadata.branches, before_meta.branches);
+        assert_eq!(view.metadata.tags, before_meta.tags);
+        assert_eq!(view.metadata.deleted_branches, before_meta.deleted_branches);
+        assert_eq!(view.metadata.deleted_tags, before_meta.deleted_tags);
+        assert_eq!(view.metadata.pull_requests, before_meta.pull_requests);
+        assert_eq!(view.metadata.objects.len(), report.objects_kept);
+        assert!(!view.metadata.objects.contains_key(&scratch_commit));
+        assert!(!view.metadata.objects.contains_key(&scratch_blob));
+        assert!(view.metadata.objects.contains_key(&base_commit));
+        assert!(view.metadata.objects.contains_key(&feature_commit));
+        assert!(view.metadata.objects.contains_key(&merge_commit));
+    }
+
+    let check = check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(check.generation, 4);
+    assert_eq!(check.objects_checked, report.objects_kept);
+
+    let metadata_names = |dir: &str| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(card_repo.join(dir))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(metadata_names("METADATA_LOG"), vec!["00000004.FRAGE"]);
+    assert_eq!(metadata_names("METADATA_MIRROR"), vec!["00000004.FRAGE"]);
+    let mut segment_names: Vec<String> = fs::read_dir(&segments_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    segment_names.sort();
+    assert_eq!(segment_names.len(), 1);
+    assert_eq!(segment_names, vec!["00000010.FRAGE".to_string()]);
+
+    // A fresh clone gets exactly the kept objects and can verify itself.
+    let repo2 = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+    assert_eq!(repo2.state.branches.len(), 1);
+    assert_eq!(repo2.state.branches.get("main"), Some(&base_commit));
+    assert_eq!(repo2.state.tags.get("v1"), Some(&base_commit));
+    assert_eq!(
+        repo2.state.pull_requests[0].merge_commit.as_deref(),
+        Some(merge_commit.as_str())
+    );
+    assert_eq!(read(&pc2.path, "base.txt"), "base\n");
+    assert!(!pc2.path.join("scratch.txt").exists());
+    assert_eq!(
+        repo2.check_local().unwrap().objects_checked,
+        report.objects_kept
+    );
+
+    // PC1 pulls the compaction generation, then pushes new work. Its stale
+    // local scratch objects must not be uploaded again.
+    let pull1 = pull_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(pull1.generation, 4);
+    assert_eq!(pull1.objects_fetched, 0);
+
+    write(&pc1.path, "base.txt", "base changed\n");
+    repo1.add_paths(&["base.txt".to_string()]).unwrap();
+    let new_commit = repo1.commit("after compact", "alice").unwrap();
+    let push3 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push3.generation, 5);
+    let push_meta = {
+        let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        assert_eq!(view.metadata.generation, 5);
+        assert!(view.metadata.objects.contains_key(&new_commit));
+        assert!(!view.metadata.objects.contains_key(&scratch_commit));
+        assert!(!view.metadata.objects.contains_key(&scratch_blob));
+        view.metadata.objects.len()
+    };
+    assert_eq!(
+        check_card(&card.path, PASSPHRASE, &code(&secret), now_unix())
+            .unwrap()
+            .objects_checked,
+        push_meta
+    );
+
+    // A second compaction has no unreachable objects left and removes the
+    // previous metadata generations and segments.
+    let report2 = compact_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(report2.generation, 6);
+    assert_eq!(report2.objects_removed, 0);
+    assert_eq!(report2.objects_kept, report2.objects_before);
+    assert_eq!(report2.segments_before, 2);
+    assert_eq!(report2.segments_removed, 2);
+    let final_check = check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(final_check.generation, 6);
+    assert_eq!(final_check.objects_checked, report2.objects_kept);
+    assert_eq!(metadata_names("METADATA_LOG"), vec!["00000006.FRAGE"]);
+    assert_eq!(metadata_names("METADATA_MIRROR"), vec!["00000006.FRAGE"]);
+}
+
+#[test]
+fn compaction_refuses_damaged_card_without_modifying_it() {
+    let card = TempDir::new("compact-damaged");
+    let pc = TempDir::new("compact-damaged-pc");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+    let mut repo = clone_repository(&card.path, &pc.path, PASSPHRASE, &code(&secret), now_unix())
+        .unwrap()
+        .repository;
+
+    write(&pc.path, "hello.txt", "hello\n");
+    repo.add_paths(&["hello.txt".to_string()]).unwrap();
+    repo.commit("hello", "alice").unwrap();
+    let push = push_repository(
+        &mut repo,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push.generation, 2);
+
+    // Corrupt a segment and leave a stale partial. Strict verification must
+    // fail before compact touches either file.
+    let segments_dir = card_repo.join("CONTENT_SEGMENTS");
+    let segment = fs::read_dir(&segments_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "FRAGE"))
+        .unwrap();
+    let mut bytes = fs::read(&segment).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] = if bytes[last] == b'}' { b']' } else { b'}' };
+    fs::write(&segment, &bytes).unwrap();
+    fs::write(segments_dir.join("00000009.FRAGE.part"), b"stale").unwrap();
+
+    let before = snapshot_tree(&card_repo);
+    let err = compact_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("card failed strict verification before compaction"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(snapshot_tree(&card_repo), before);
+}

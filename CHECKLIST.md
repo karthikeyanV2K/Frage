@@ -1,0 +1,104 @@
+# Frage implementation checklist
+
+Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented limitation.
+
+## 0. Foundation
+
+- [x] Full project naming (`frage`, `.frage`, `FRAGE/`, `.FRAGE` files, full command names)
+- [x] Argon2id passphrase KDF
+- [x] XChaCha20-Poly1305 AEAD + BLAKE3 subkeys
+- [x] Dual encrypted key envelopes with fallback on one corrupt copy
+- [x] Dual authenticated superblocks with generation selection
+- [x] TOTP enrollment and verification (RFC 6238, ±1 step)
+- [x] Local per-PC hashed sessions and device ID
+- [x] `frage version`, `frage format`, `frage unlock`, `frage check` (foundation)
+
+## 1. Local repository (PC SSD)
+
+- [x] Encrypted local object store (blobs, trees, commits)
+- [x] Local state: HEAD, branches, tags, index, remotes, pull requests, pending deletion intents, card-generation baseline (encrypted/authenticated in `STATE.FRAGE` under the data key)
+- [x] `frage clone` from an initialized card
+- [x] `frage init` local repository
+- [x] `frage status`
+- [x] `frage add` (files, directories, deletions)
+- [x] `frage commit`
+- [x] `frage log`
+- [x] `frage show`
+- [x] `frage diff` (snapshots and working changes)
+- [x] `frage branch` list / create / delete
+- [x] `frage switch` (blocks switching over staged/unstaged changes or untracked overwrite conflicts)
+- [x] `frage tag` list / create / delete
+- [x] `frage restore`
+- [x] `frage merge` (fast-forward + file-level three-way merge, conflict report, clean-tree guard)
+- [~] `frage rebase` — not implemented; documented limitation in README (use merge or recreate branch)
+
+## 2. Card remote (GitHub-style central repository)
+
+- [x] Append-only encrypted content segments
+- [x] Encrypted metadata snapshot frames (log + mirror, 2x)
+- [x] Push: new objects -> segments -> metadata log/mirror -> superblock
+- [x] Read-back verification before commit (segments, metadata copies, superblocks)
+- [x] Pull / clone of missing objects
+- [x] Fast-forward enforcement and divergent-history protection
+- [x] Rollback detection against the local per-card highest generation baseline, with `--accept-rollback` override on `push`/`pull`/`sync`
+- [x] Branch/tag deletion propagation via local pending tombstones and card metadata tombstones, recreation clears tombstones, deletion conflicts rejected
+- [x] Crash-safe segment publication: new segments staged as `.FRAGE.part`, read-back verified, promoted before metadata; staged files removed on failure and stale partials cleaned after validation
+- [x] `frage remote add` / `list` / `remove`
+- [x] `frage push`, `frage pull`, `frage sync`
+- [x] `frage check` deep verification of segments/metadata/objects
+- [x] `frage recover` from older valid metadata generation, repairing metadata copies, superblocks and one corrupt key-envelope copy
+- [x] `frage compact` — strict pre-check, reachability pruning (branches/tags/merged PR merge commits), staged segment rewrite, new metadata generation, old metadata/segment/partial cleanup (tested)
+
+## 3. Pull requests and reviews
+
+- [x] Local PR record model (open / merged / closed, comments, reviews)
+- [x] `frage pull-request create`
+- [x] `frage pull-request list`
+- [x] `frage pull-request show`
+- [x] `frage pull-request comment`
+- [x] `frage pull-request review` (approve / request changes / comment)
+- [x] `frage pull-request merge`
+- [x] `frage pull-request close`
+- [x] PR sync through card metadata with revision conflict handling (tested in both directions)
+
+## 4. Web interface
+
+- [x] Local server at `127.0.0.1` (`frage serve --port 7070`)
+- [x] Token/cookie session authentication (one-time login URL, HttpOnly SameSite=Strict cookie, local session store, logout revokes token)
+- [x] Repository overview, branches/tags, commits, commit diff, tree/blob, PR pages
+- [~] Write actions through browser: PR comment/review/merge/close implemented with `--allow-write` + CSRF; file editing and commits remain CLI-only (documented)
+- [x] HTML escaping and restrictive Content-Security-Policy headers
+
+## 5. Security, corruption defense, DLP
+
+- [x] Tamper detection on local state, objects, segments, metadata, superblocks (AEAD + keyed object IDs; tampered state/segment tests)
+- [x] One-corrupt-copy fallback tests for envelopes, superblocks and metadata mirror
+- [x] Recovery from bad newest metadata generation (tested)
+- [x] Push failure leaves previous card generation intact (tested for divergent-branch, PR-revision and deletion-conflict rejection via full card snapshot comparison; mid-stream object failure removes staged `.part` files and leaves the card snapshot unchanged)
+- [x] Rollback detection and branch/tag deletion propagation/recreation/conflict resolution tested (workflow integration tests)
+- [x] Compaction strict-refusal, live-object pruning, tombstone/PR preservation, old-file cleanup and post-compaction push tests; CLI compact test
+- [x] Session tokens never written to card or in plaintext locally (unit test asserts raw token is not persisted)
+- [x] `.frage`/worktree excluded from its own scans (worktree walker skips `.frage`; status test confirms)
+- [x] Documented limits: content 1x, metadata 2x, TOTP second factor, raw mode pending, no independent audit
+
+## 6. Raw mode
+
+- [ ] Raw-mode backend implemented and safely tested
+- [x] Raw-mode command refuses cleanly in this milestone rather than risking a device
+
+## 7. Verification
+
+- [x] Tests for crypto, TOTP, session, objects, trees, merge (unit tests for TOTP/session/web transport + integration tests for crypto/object/tree/merge paths)
+- [x] Integration tests for local workflow, clone, push, pull, PR, recovery, divergence, corruption fallback and web UI
+- [x] `cargo test` passes (9 library unit tests + 7 foundation + 11 workflow + 2 web + 2 CLI end-to-end = 31 tests)
+- [x] `cargo clippy --all-targets` clean
+- [x] README updated with working command reference, storage/data model, security notes and limitations
+
+## 8. Deferred (not in v0.1 checklist)
+
+- [ ] `frage rebase`
+- [ ] Divergent-branch reconciliation (diverged branches are currently refused)
+- [ ] Raw-device storage backend with explicit destructive safeguards
+- [ ] Device enrollment (per-PC keys approved by existing device + admin TOTP)
+- [ ] Recovery codes, passphrase change, key rotation
+- [ ] Web file editing / commit / push actions
