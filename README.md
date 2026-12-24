@@ -2,7 +2,7 @@
 
 Frage is a local, encrypted, GitHub-style repository designed around a removable SD card or USB drive as the central remote, while the working repository and working tree stay on the PC/laptop SSD.
 
-> **Status: v0.1 file-mode implementation.** The main local repository workflow (including linear rebase), card sync (with rollback detection, branch/tag deletion propagation, staged segment publication and `--force` reconciliation), card and local compaction, pull requests, corruption checks/recovery and a local web interface with file editing, commits and card push are implemented and tested. The on-card format is still early and has not had an independent security audit. Raw-device storage, recovery codes, passphrase change, key rotation and device enrollment are not implemented yet. See [Limitations](#limitations).
+> **Status: v0.1 file-mode implementation.** The main local repository workflow (including linear rebase), card sync (with rollback detection, branch/tag deletion propagation, staged segment publication and `--force` reconciliation), card and local compaction, pull requests, corruption checks/recovery, recovery codes, passphrase change/reset, per-device enrollment/revocation and a local web interface with file editing, commits and card push are implemented and tested. The on-card format is still early and has not had an independent security audit. Raw-device storage, full data-key rotation, content chunk deduplication and interactive conflict resolution are not implemented yet. See [Limitations](#limitations).
 
 ## What works
 
@@ -28,6 +28,9 @@ Frage is a local, encrypted, GitHub-style repository designed around a removable
   - Argon2id passphrase KDF, XChaCha20-Poly1305 AEAD, BLAKE3 subkeys, per-object keyed hashes.
   - TOTP second factor (RFC 6238) and per-PC hashed local sessions.
   - Dual key envelopes and dual superblocks with one-copy fallback for opening; strict `check` verifies both copies.
+  - Envelope credential slots: primary passphrase, per-device passphrase slots, recovery-code slots (unlock without TOTP) and short-lived one-time device enrollment invites; legacy envelopes without the new optional fields still load.
+  - Recovery codes (`FRAGE-REC-<8hex>-<40hex>`), reuse until rotated, passphrase change (rewrap same data key with fresh salt, preserving device/recovery/TOTP material) and recovery-code passphrase reset.
+  - Device enrollment: an already-authorized device creates a short-lived one-time invite (`FRAGE-ENROLL-<16hex>-<40hex>`); another PC claims it, chooses a device passphrase, gets the data key/TOTP secret, adds its own slot to the card envelope and clones with the same data key. Device slots can be listed and revoked.
   - `recover` falls back to the newest metadata generation whose referenced objects all verify, repairs both metadata copies, both superblocks and a missing/corrupt key-envelope copy.
 - **Local web interface**
   - Read-only overview, commits, commit detail with diff, tree/blob browser, branches, tags and pull request pages.
@@ -89,6 +92,28 @@ frage compact E:\ --keep-previous
 frage compact --local
 ```
 
+Recovery codes, passphrase change and device enrollment:
+
+```powershell
+# Generate recovery codes on the card (or omit E:\ / pass --repository for a local repo):
+frage recovery generate E:\ --count 6
+frage recovery unlock E:\ --code FRAGE-REC-xxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+frage recovery totp E:\ --code FRAGE-REC-xxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+# Change passphrase with old passphrase + TOTP, or reset it with a recovery code:
+frage passphrase change E:\
+frage passphrase reset E:\ --recovery-code FRAGE-REC-...
+
+# Enroll another PC from the card:
+frage device invite E:\ --label laptop-2 --ttl 600
+frage clone E:\ C:\work\my-project-2 --enroll FRAGE-ENROLL-...
+frage device list E:\
+frage device revoke E:\ <device-slot-id>
+
+# Clone using a recovery code instead of passphrase + TOTP:
+frage clone E:\ C:\work\my-project-recovered --recovery-code FRAGE-REC-...
+```
+
 Web interface:
 
 ```powershell
@@ -99,7 +124,7 @@ frage --repository C:\work\my-project serve --port 7070
 frage --repository C:\work\my-project serve --port 7070 --allow-write
 ```
 
-Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_AUTHOR` and `FRAGE_STATE_DIR` (local session/device state directory). Without `FRAGE_PASSPHRASE`/`FRAGE_TOTP`, the CLI prompts on the terminal.
+Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_NEW_PASSPHRASE` (new passphrase for change/reset/enrollment), `FRAGE_RECOVERY_CODE`, `FRAGE_ENROLLMENT_CODE`, `FRAGE_AUTHOR` and `FRAGE_STATE_DIR` (local session/device state directory). Without `FRAGE_PASSPHRASE`/`FRAGE_TOTP` (or the relevant code variable), the CLI prompts on the terminal.
 
 ## Command reference
 
@@ -108,8 +133,16 @@ Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_AUTHO
 | `frage version` | Print version |
 | `frage format <path> --mode file` | Initialize an encrypted card repository at `<path>/FRAGE` |
 | `frage init <path>` | Initialize a local PC repository at `<path>` |
-| `frage clone <card> <destination>` | Clone card repository into a local PC repository and configure remote `sd` |
+| `frage clone <card> <destination> [--recovery-code <code>] [--enroll <invite>]` | Clone card repository into a local PC repository and configure remote `sd`; optionally clone with a recovery code or claim a device enrollment invite |
 | `frage unlock <path>` | Unlock a card and create a local PC session |
+| `frage recovery generate [<path>] [--count N]` | Generate new recovery codes on a card or local repository (invalidates all old codes in that envelope) |
+| `frage recovery unlock <path> --code <code>` | Verify a recovery code against a local repository or card |
+| `frage recovery totp [<path>] [--code <code>]` | Show the TOTP secret/URI after unlocking with a recovery code |
+| `frage passphrase change [<path>]` | Rewrap the primary passphrase slot with a fresh KDF salt using old passphrase + TOTP |
+| `frage passphrase reset [<path>] --recovery-code <code>` | Reset the primary passphrase using a recovery code (no TOTP required) |
+| `frage device invite <card> --label <label> [--ttl seconds]` | Create a short-lived one-time device enrollment invite on a card |
+| `frage device list <card>` | List device slots, recovery slots and pending enrollment invites |
+| `frage device revoke <card> <slot-id>` | Remove one device credential slot from the card envelope |
 | `frage check <path>` | Strict verification of a local repository or card repository |
 | `frage recover <path>` | Repair a card to its newest valid metadata generation |
 | `frage compact [<path>] [--local] [--keep-previous]` | Rewrite reachable card objects into fresh segments and delete old metadata generations/unreferenced segments; `--keep-previous` retains one prior generation for recovery; `--local` compacts the local PC object store |
@@ -212,11 +245,16 @@ Passphrase ──Argon2id──► key-encryption key ──► unwrap data key
 | TOTP | RFC 6238 HMAC-SHA1, 6 digits, 30 seconds, ±1 step window |
 | Session token | 256-bit random token; only BLAKE3 hash persisted in the PC state directory |
 
-- **Data at rest** is encrypted under a random data key. The passphrase unwraps that key.
-- **TOTP is a second factor** for unlocking on a PC and enrolling another PC. It is not a static encryption key and is not an offline encryption factor: someone who knows the passphrase and bypasses this CLI could unwrap the data key. Device enrollment with per-PC keys is planned but not implemented.
-- **Sessions are per-PC.** A token copied to another PC does not exist in that PC's local session store; the other PC must unlock with passphrase + current TOTP.
+- **Data at rest** is encrypted under a random data key. The passphrase (or device credential) unwraps that key.
+- **TOTP is a second factor** for unlocking on a PC and enrolling another PC. It is not a static encryption key and is not an offline encryption factor: someone who knows the passphrase and bypasses this CLI could unwrap the data key.
+- **Credential slots:** the key envelope holds the primary passphrase-wrapped data key plus optional device slots, recovery-code slots and pending enrollment grants. Each slot has its own Argon2id salt and AAD-bound wrapped data key; device slots require TOTP after unwrap, recovery slots do not. Legacy envelopes without these fields still load.
+- **Recovery codes** are `FRAGE-REC-<8 hex id>-<40 hex secret>`. They are reusable until you generate a replacement set (which immediately invalidates all old codes in that envelope). A recovery code unlocks without TOTP and can reset the primary passphrase or reveal the TOTP secret; it does not rotate the data key.
+- **Device enrollment:** an existing passphrase/device credential + TOTP creates a short-lived one-time invite `FRAGE-ENROLL-<16 hex id>-<40 hex secret>`. The new PC claims it with its own new device passphrase, receives the existing data key and TOTP secret, adds a device slot to the card envelope and clones with the same data key. Invites expire and are consumed atomically from the envelope; old/reused codes are rejected.
+- **Passphrase change** rewraps the same data key under a new primary passphrase and fresh KDF salt while preserving device slots, recovery codes and the TOTP secret. It does not rotate the data key or re-encrypt existing objects/metadata.
+- **Local and card envelopes are separate:** generating recovery codes, changing the passphrase or revoking a device operates on the envelope of the path you name (local repo or card). Run the command on both when both should change. Revoking a device slot only removes it from that envelope; a local clone already has its own envelope copy and data, which cannot be erased remotely.
+- **Sessions are per-PC.** A token copied to another PC does not exist in that PC's local session store; the other PC must unlock with its passphrase/device credential + current TOTP (or a recovery code).
 - **The SD card never receives session tokens or plaintext key material.**
-- **Losing the passphrase or authenticator enrollment means losing access.** Recovery codes are not implemented.
+- **Losing the passphrase, recovery codes and authenticator enrollment means losing access.**
 
 ## Corruption defense
 
@@ -248,7 +286,7 @@ Passphrase ──Argon2id──► key-encryption key ──► unwrap data key
 - **No automatic PR revision merge**; same-revision conflicts are rejected.
 - **Content is encrypted but not chunk-deduplicated**; content is stored once per object on the card, metadata twice.
 - **Web editing limits:** binary files and large files are CLI-only; the running web server keeps its in-memory repository state and does not auto-refresh after external CLI changes; push from the web uses default sync options (no `--force`/`--accept-rollback`).
-- **No device enrollment, recovery codes, key rotation or passphrase change** commands yet.
+- **No full key rotation yet:** passphrase change/reset, recovery-code rotation and device enrollment/revocation change envelope slots but never rotate the repository data key or re-encrypt existing card objects/metadata. A compromised passphrase/device credential still requires manual re-encryption into a fresh repository.
 - **No independent security audit**; treat this as an early implementation.
 
 ## Build and test
@@ -260,12 +298,12 @@ cargo clippy --all-targets
 cargo run -- version
 ```
 
-Current test suite (38 tests) covers:
+Current test suite (47 tests) covers:
 
 - Foundation: key envelopes (including one-corrupt-copy fallback and tamper rejection), superblocks (including one-corrupt-copy fallback), TOTP window, local session isolation, refusal to initialize over an existing repository.
 - Local workflow: init, add/status/commit, log/show/diff/restore, branch/switch, fast-forward and three-way merge, conflict rejection, linear rebase onto updated upstream (commit metadata/parent rewrites, combined tree, up-to-date/fast-forward cases, dirty/conflict/merge-commit guards), tags, PR comments/reviews/merge/close, local check, encrypted local state and tampered-state rejection.
 - Card sync: empty clone, commit/branch/tag/PR push, strict card check, second-PC clone, push/pull fast-forward, PR revision sync, divergent push/pull rejection without card mutation, concurrent PR edit rejection, rollback rejection and `--accept-rollback` reset, branch/tag deletion propagation and recreation, deletion conflict rejection/resolution by pull, `.part` segment staging and cleanup, and `--force` push/pull reconciliation of divergent branches and conflicting pending branch deletions (with tombstone recording and card still strict-check clean).
 - Compaction: strict refusal on a damaged card without modifying it (including stale partials), live-object reachability pruning (deleted branch objects dropped, merged PR merge commits kept), tombstone/PR preservation, old metadata/segment removal, stale partial cleanup and id avoidance, fresh-clone verification, pull/push after compaction without re-uploading stale local objects, repeated compaction, `--keep-previous` retaining the prior generation/segments for recovery fallback, and local `--local` compaction removing unreachable objects while preserving staged blobs and local check/state validity.
-- Recovery: corrupt newest metadata fallback, single corrupt metadata mirror repair, single corrupt superblock repair, single corrupt key-envelope repair, tampered segment detection.
+- Recovery: legacy envelope deserialization, corrupt newest metadata fallback, single corrupt metadata mirror repair, single corrupt superblock repair, single corrupt key-envelope repair, tampered segment detection; local and card recovery-code generation/rotation/TOTP reveal/passphrase reset, passphrase change preserving slots, device invite/claim/one-time consumption/expiry/device unlock/revocation, and clone with recovery code or enrollment.
 - Web: session login/cookie auth, overview/commits/commit diff/tree/blob/branches/tags/PR pages, HTML escaping, CSRF rejection, PR comment/review/merge actions, read-only mode rejection, logout revocation, and `--allow-write` file creation/edit/delete staging, path-traversal/`.frage` rejection, commit and key-based push to a card.
-- CLI end-to-end: spawns the built `frage` binary for `serve --port 0` (one-time login URL, HTTP login, overview, commits, tree/blob and unauthenticated rejection), for `compact <card>` (verifies output and resulting card generation) and for `rebase main` (verifies output, rewritten branch tip and clean materialized worktree). On Windows the `serve` spawn can be slow (around 25 seconds on some machines) because the process stays alive; the other tests complete in a few seconds.
+- CLI end-to-end: spawns the built `frage` binary for `serve --port 0` (one-time login URL, HTTP login, overview, commits, tree/blob and unauthenticated rejection), for `compact <card>` (verifies output and resulting card generation), for `rebase main` (verifies output, rewritten branch tip and clean materialized worktree) and for the recovery/device/passphrase flow (generate/unlock/totp, recovery clone, invite + enrollment clone, list, passphrase change/reset and device revoke). On Windows the `serve` spawn can be slow and the CLI recovery flow uses production Argon2id (around 50 seconds on some machines); the other tests complete in a few seconds.

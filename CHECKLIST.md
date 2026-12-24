@@ -41,7 +41,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Pull / clone of missing objects
 - [x] Fast-forward enforcement and divergent-history protection by default; `push --force` / `pull --force` reconcile diverged/ahead branches and force resolves branch deletion conflicts (tags immutable, checked-out branch never deleted, dirty pull refused)
 - [x] Local object-store compaction (`frage compact --local`) removing unreachable objects while keeping branches/tags/merged PR commits/staged index blobs
-- [x] Recovery codes, passphrase change, key rotation, device enrollment (not implemented yet — remaining deferred items)
+- [x] Recovery codes, passphrase change/reset, per-device credential slots and one-time device enrollment invites/revocation (implemented and tested; full data-key rotation still deferred)
 - [x] Rollback detection against the local per-card highest generation baseline, with `--accept-rollback` override on `push`/`pull`/`sync`
 - [x] Branch/tag deletion propagation via local pending tombstones and card metadata tombstones, recreation clears tombstones, deletion conflicts rejected
 - [x] Crash-safe segment publication: new segments staged as `.FRAGE.part`, read-back verified, promoted before metadata; staged files removed on failure and stale partials cleaned after validation
@@ -50,6 +50,10 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] `frage check` deep verification of segments/metadata/objects
 - [x] `frage recover` from older valid metadata generation, repairing metadata copies, superblocks and one corrupt key-envelope copy
 - [x] `frage compact` — strict pre-check, reachability pruning (branches/tags/merged PR merge commits), staged segment rewrite, new metadata generation, old metadata/segment/partial cleanup (tested); `--keep-previous` retains prior generation/segments for recovery
+- [x] Recovery codes (`FRAGE-REC-...`) generated/rotated on local repo or card; unlock without TOTP; TOTP secret reveal; passphrase reset with recovery code
+- [x] Passphrase change with old passphrase + TOTP preserving device slots, recovery codes and TOTP secret
+- [x] Device enrollment invites (`FRAGE-ENROLL-...`, TTL, one-time consumption, expiry) and `clone --enroll` adding device slot and cloning with same data key; device list/revoke; `clone --recovery-code`
+- [x] Legacy key-envelope compatibility via optional defaulted slot fields
 
 ## 3. Pull requests and reviews
 
@@ -81,7 +85,8 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Compaction strict-refusal, live-object pruning, tombstone/PR preservation, old-file cleanup and post-compaction push tests; CLI compact test
 - [x] Session tokens never written to card or in plaintext locally (unit test asserts raw token is not persisted)
 - [x] `.frage`/worktree excluded from its own scans (worktree walker skips `.frage`; status test confirms)
-- [x] Documented limits: content 1x, metadata 2x, TOTP second factor, raw mode pending, no independent audit
+- [x] Recovery/envelope tests: legacy envelope load, recovery-code wrap/unlock/rotation, device enrollment claim/expiry/one-time consumption/revoke, passphrase change/reset preserving recovery/device/TOTP material, card/local integration and clone with recovery/enrollment
+- [x] Documented limits: content 1x, metadata 2x, TOTP second factor, raw mode pending, no full key rotation, local/card envelopes separate, revocation cannot erase local copies, no independent audit
 
 ## 6. Raw mode
 
@@ -92,7 +97,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 
 - [x] Tests for crypto, TOTP, session, objects, trees, merge (unit tests for TOTP/session/web transport + integration tests for crypto/object/tree/merge paths)
 - [x] Integration tests for local workflow (including linear rebase), clone, push, pull, PR, recovery, divergence, corruption fallback and web UI
-- [x] `cargo test` passes (9 library unit tests + 7 foundation + 16 workflow + 3 web + 3 CLI end-to-end = 38 tests)
+- [x] `cargo test` passes (14 library unit tests + 7 foundation + 19 workflow + 3 web + 4 CLI end-to-end = 47 tests)
 - [x] `cargo clippy --all-targets` clean
 - [x] README updated with working command reference, storage/data model, security notes and limitations
 
@@ -103,7 +108,8 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Local object-store compaction
 - [x] Card compaction keeping previous generation for recovery fallback
 - [ ] Raw-device storage backend with explicit destructive safeguards
-- [ ] Device enrollment (per-PC keys approved by existing device + admin TOTP)
-- [ ] Recovery codes, passphrase change, key rotation
+- [x] Device enrollment (per-PC keys approved by existing device + admin TOTP)
+- [x] Recovery codes, passphrase change/reset
+- [ ] Full data-key rotation / re-encryption of existing card data
 - [ ] Content chunk deduplication
 - [ ] Interactive merge/rebase conflict resolution (`--continue`/`--abort`)

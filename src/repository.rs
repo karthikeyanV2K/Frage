@@ -292,7 +292,8 @@ impl Repository {
         Ok(repo)
     }
 
-    /// Open an existing local repository with passphrase + TOTP.
+    /// Open an existing local repository with passphrase/device credential +
+    /// TOTP.
     pub fn open(root: &Path, passphrase: &str, totp_code: &str, unix_seconds: u64) -> Result<Self> {
         let meta_dir = root.join(LOCAL_DIR_NAME);
         if !meta_dir.is_dir() {
@@ -305,6 +306,114 @@ impl Repository {
             bail!("local state belongs to a different repository than the key envelope");
         }
         Self::open_with_key_and_state(root, envelope, data_key, state)
+    }
+
+    /// Open an existing local repository using a recovery code. Recovery codes
+    /// do not require the TOTP code.
+    pub fn open_with_recovery_code(
+        root: &Path,
+        recovery_code: &str,
+        unix_seconds: u64,
+    ) -> Result<Self> {
+        let meta_dir = root.join(LOCAL_DIR_NAME);
+        if !meta_dir.is_dir() {
+            bail!("no local Frage repository at {}", root.display());
+        }
+        let envelope = KeyEnvelope::load(&meta_dir)?;
+        let data_key = envelope.unlock_with_recovery_code(recovery_code, unix_seconds)?;
+        let state = load_state(&meta_dir, &data_key)?;
+        if state.repo_id != envelope.repo_id {
+            bail!("local state belongs to a different repository than the key envelope");
+        }
+        Self::open_with_key_and_state(root, envelope, data_key, state)
+    }
+
+    /// Replace the local key-envelope copies after verifying read-back.
+    pub fn write_envelope(&mut self, envelope: KeyEnvelope) -> Result<()> {
+        envelope.validate()?;
+        if envelope.repo_id != self.state.repo_id {
+            bail!("refusing to replace key envelope with one for a different repository");
+        }
+        envelope.write_copies(&self.meta_dir)?;
+        let reloaded = KeyEnvelope::load(&self.meta_dir)?;
+        if reloaded != envelope {
+            bail!("local key envelope read-back verification failed");
+        }
+        self.envelope = envelope;
+        Ok(())
+    }
+
+    /// Decrypt and return the repository TOTP secret (used for re-enrollment
+    /// after unlocking with a recovery code).
+    pub fn decrypt_totp_secret(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.envelope.decrypt_totp_secret(&self.data_key)
+    }
+
+    /// Generate replacement recovery codes for the local key envelope. All
+    /// previous local recovery codes stop working once written.
+    pub fn generate_recovery_codes<F>(
+        &mut self,
+        count: usize,
+        unix_seconds: u64,
+        make_kdf: F,
+    ) -> Result<Vec<String>>
+    where
+        F: FnMut() -> KdfConfig,
+    {
+        let (updated, codes) =
+            self.envelope
+                .with_new_recovery_codes(&self.data_key, unix_seconds, make_kdf, count)?;
+        self.write_envelope(updated)?;
+        Ok(codes)
+    }
+
+    /// Rewrap the local primary passphrase slot with a new passphrase and
+    /// fresh KDF salt. The old passphrase and a current TOTP code are required.
+    pub fn change_passphrase(
+        &mut self,
+        old_passphrase: &str,
+        totp_code: &str,
+        new_passphrase: &str,
+        unix_seconds: u64,
+        new_kdf: KdfConfig,
+    ) -> Result<()> {
+        let updated = self.envelope.change_passphrase(
+            old_passphrase,
+            totp_code,
+            new_passphrase,
+            unix_seconds,
+            new_kdf,
+        )?;
+        // Only commit the envelope once we know the data key still decrypts
+        // local state.
+        let state = load_state(&self.meta_dir, &self.data_key)?;
+        if state.repo_id != updated.repo_id {
+            bail!("updated envelope repository id mismatch");
+        }
+        self.write_envelope(updated)
+    }
+
+    /// Reset the local primary passphrase using a recovery code (no TOTP
+    /// required).
+    pub fn reset_passphrase_with_recovery_code(
+        &mut self,
+        recovery_code: &str,
+        new_passphrase: &str,
+        unix_seconds: u64,
+        new_kdf: KdfConfig,
+    ) -> Result<()> {
+        let data_key = self
+            .envelope
+            .unlock_with_recovery_code(recovery_code, unix_seconds)?;
+        if *data_key != *self.data_key {
+            bail!("recovery code does not match the unlocked repository data key");
+        }
+        let updated = self.envelope.reset_passphrase_with_data_key(
+            &self.data_key,
+            new_passphrase,
+            new_kdf,
+        )?;
+        self.write_envelope(updated)
     }
 
     /// Build a repository handle from already-unlocked material. Used by clone

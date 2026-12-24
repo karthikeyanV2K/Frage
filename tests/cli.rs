@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use frage::crypto::KdfConfig;
-use frage::remote::{check_card, clone_repository, push_repository};
+use frage::remote::{check_card, clone_repository, push_repository, CardRemote};
 use frage::repository::Repository;
 use frage::store::CardStore;
 use frage::totp;
@@ -267,4 +267,228 @@ fn cli_rebase_command_replays_onto_upstream() {
     assert!(status.staged.is_empty());
     assert!(status.unstaged.is_empty());
     assert!(status.untracked.is_empty());
+}
+
+#[test]
+fn cli_recovery_passphrase_and_device_enrollment_flow() {
+    let card = TempDir::new("cli-enroll-card");
+    let pc1 = TempDir::new("cli-enroll-pc1");
+    let pc2 = TempDir::new("cli-enroll-pc2");
+    let pc3 = TempDir::new("cli-enroll-pc3");
+    let state = TempDir::new("cli-enroll-state");
+    let secret = totp::generate_secret();
+    CardStore::initialize(&card.path, PASSPHRASE, &secret[..], KdfConfig::for_tests()).unwrap();
+    let totp_now = || totp::code_at(&secret[..], now_unix()).unwrap();
+    let mut repo = clone_repository(&card.path, &pc1.path, PASSPHRASE, &totp_now(), now_unix())
+        .unwrap()
+        .repository;
+    fs::write(pc1.path.join("a.txt"), "a\n").unwrap();
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    repo.commit("a", "alice").unwrap();
+    push_repository(&mut repo, &card.path, PASSPHRASE, &totp_now(), now_unix()).unwrap();
+
+    let first_line = |stdout: &str, prefix: &str| -> String {
+        stdout
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix(prefix)
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_else(|| panic!("missing line starting with {prefix}; stdout: {stdout}"))
+    };
+
+    let card_s = card.path.to_str().unwrap().to_string();
+
+    // Recovery generate + unlock + TOTP reveal.
+    let (ok, stdout, stderr) = run_frage(
+        &["recovery", "generate", &card_s, "--count", "1"],
+        &[
+            ("FRAGE_PASSPHRASE", PASSPHRASE),
+            ("FRAGE_TOTP", &totp_now()),
+        ],
+        &state.path,
+    );
+    assert!(
+        ok,
+        "recovery generate failed: stdout={stdout} stderr={stderr}"
+    );
+    let recovery = stdout
+        .lines()
+        .map(|line| line.trim())
+        .find(|line| line.starts_with("FRAGE-REC-"))
+        .unwrap_or_else(|| panic!("missing recovery code; stdout: {stdout}"))
+        .to_string();
+
+    let (ok, stdout, stderr) = run_frage(
+        &["recovery", "unlock", &card_s, "--code", &recovery],
+        &[],
+        &state.path,
+    );
+    assert!(
+        ok,
+        "recovery unlock failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("Recovery code accepted for card repository."));
+
+    let (ok, stdout, stderr) = run_frage(
+        &["recovery", "totp", &card_s, "--code", &recovery],
+        &[],
+        &state.path,
+    );
+    assert!(ok, "recovery totp failed: stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains(&totp::encode_secret(&secret[..])));
+
+    // Clone with recovery code.
+    let pc3_s = pc3.path.to_str().unwrap().to_string();
+    let (ok, stdout, stderr) = run_frage(
+        &["clone", &card_s, &pc3_s, "--recovery-code", &recovery],
+        &[],
+        &state.path,
+    );
+    assert!(
+        ok,
+        "clone --recovery-code failed: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(fs::read_to_string(pc3.path.join("a.txt")).unwrap(), "a\n");
+
+    // Device invite + enrollment clone.
+    let (ok, stdout, stderr) = run_frage(
+        &[
+            "device",
+            "invite",
+            &card_s,
+            "--label",
+            "cli-laptop",
+            "--ttl",
+            "60",
+        ],
+        &[
+            ("FRAGE_PASSPHRASE", PASSPHRASE),
+            ("FRAGE_TOTP", &totp_now()),
+        ],
+        &state.path,
+    );
+    assert!(ok, "device invite failed: stdout={stdout} stderr={stderr}");
+    let invite = first_line(&stdout, "Invite code:");
+    assert!(invite.starts_with("FRAGE-ENROLL-"));
+
+    const DEVICE_PASS: &str = "cli device passphrase 123";
+    let pc2_s = pc2.path.to_str().unwrap().to_string();
+    let (ok, stdout, stderr) = run_frage(
+        &["clone", &card_s, &pc2_s, "--enroll", &invite],
+        &[("FRAGE_NEW_PASSPHRASE", DEVICE_PASS)],
+        &state.path,
+    );
+    assert!(ok, "clone --enroll failed: stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("Device label:      cli-laptop"),
+        "stdout: {stdout}"
+    );
+    assert_eq!(fs::read_to_string(pc2.path.join("a.txt")).unwrap(), "a\n");
+
+    let store = CardStore::open(&card.path).unwrap();
+    assert_eq!(store.envelope.device_slots.len(), 1);
+    assert_eq!(store.envelope.device_slots[0].label, "cli-laptop");
+    let slot_id = store.envelope.device_slots[0].id.clone();
+
+    let (ok, stdout, stderr) = run_frage(
+        &["device", "list", &card_s],
+        &[
+            ("FRAGE_PASSPHRASE", PASSPHRASE),
+            ("FRAGE_TOTP", &totp_now()),
+        ],
+        &state.path,
+    );
+    assert!(ok, "device list failed: stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("cli-laptop"), "stdout: {stdout}");
+    assert!(stdout.contains("Device slots:"), "stdout: {stdout}");
+
+    // CLI passphrase change, then reset with recovery code.
+    let (ok, stdout, stderr) = run_frage(
+        &["passphrase", "change", &card_s],
+        &[
+            ("FRAGE_PASSPHRASE", PASSPHRASE),
+            ("FRAGE_TOTP", &totp_now()),
+            ("FRAGE_NEW_PASSPHRASE", "cli new card passphrase 123"),
+        ],
+        &state.path,
+    );
+    assert!(
+        ok,
+        "passphrase change failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(CardRemote::open(&card.path, PASSPHRASE, &totp_now(), now_unix()).is_err());
+    assert!(CardRemote::open(
+        &card.path,
+        "cli new card passphrase 123",
+        &totp_now(),
+        now_unix()
+    )
+    .is_ok());
+
+    let (ok, stdout, stderr) = run_frage(
+        &["passphrase", "reset", &card_s, "--recovery-code", &recovery],
+        &[("FRAGE_NEW_PASSPHRASE", "cli reset card passphrase 456")],
+        &state.path,
+    );
+    assert!(
+        ok,
+        "passphrase reset failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(CardRemote::open(
+        &card.path,
+        "cli new card passphrase 123",
+        &totp_now(),
+        now_unix()
+    )
+    .is_err());
+    assert!(CardRemote::open(
+        &card.path,
+        "cli reset card passphrase 456",
+        &totp_now(),
+        now_unix()
+    )
+    .is_ok());
+
+    // Revoke the enrolled device slot via CLI.
+    let (ok, stdout, stderr) = run_frage(
+        &["device", "revoke", &card_s, &slot_id],
+        &[
+            ("FRAGE_PASSPHRASE", "cli reset card passphrase 456"),
+            ("FRAGE_TOTP", &totp_now()),
+        ],
+        &state.path,
+    );
+    assert!(ok, "device revoke failed: stdout={stdout} stderr={stderr}");
+    assert!(CardRemote::open(&card.path, DEVICE_PASS, &totp_now(), now_unix()).is_err());
+    assert!(CardRemote::open(
+        &card.path,
+        "cli reset card passphrase 456",
+        &totp_now(),
+        now_unix()
+    )
+    .is_ok());
+    assert!(Repository::open(&pc2.path, DEVICE_PASS, &totp_now(), now_unix()).is_ok());
+}
+
+fn run_frage(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    state: &std::path::Path,
+) -> (bool, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_frage"));
+    command
+        .args(args)
+        .env("FRAGE_STATE_DIR", state)
+        .stdin(Stdio::null());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
 }

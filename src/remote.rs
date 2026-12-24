@@ -844,15 +844,15 @@ pub struct CloneReport {
     pub generation: u64,
 }
 
-pub fn clone_repository(
-    card_path: &Path,
-    destination: &Path,
-    passphrase: &str,
-    totp_code: &str,
-    unix_seconds: u64,
-) -> Result<CloneReport> {
-    let card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
+pub struct EnrollmentCloneReport {
+    pub clone: CloneReport,
+    pub slot: crate::envelope::DeviceSlot,
+    /// The repository TOTP secret, returned once so the new device can
+    /// configure an authenticator.
+    pub totp_secret: Zeroizing<Vec<u8>>,
+}
 
+fn validate_clone_destination(destination: &Path) -> Result<()> {
     if destination.exists() {
         let is_empty = fs::read_dir(destination)
             .with_context(|| format!("reading {}", destination.display()))?
@@ -865,6 +865,67 @@ pub fn clone_repository(
             );
         }
     }
+    Ok(())
+}
+
+pub fn clone_repository(
+    card_path: &Path,
+    destination: &Path,
+    passphrase: &str,
+    totp_code: &str,
+    unix_seconds: u64,
+) -> Result<CloneReport> {
+    let card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
+    clone_from_card(card, destination)
+}
+
+/// Clone a card using a recovery code instead of the passphrase and TOTP.
+pub fn clone_repository_with_recovery_code(
+    card_path: &Path,
+    destination: &Path,
+    recovery_code: &str,
+    unix_seconds: u64,
+) -> Result<CloneReport> {
+    validate_clone_destination(destination)?;
+    let store = CardStore::open(card_path)?;
+    let unlocked = store.unlock_with_recovery_code(recovery_code, unix_seconds)?;
+    let card =
+        CardRemote::open_with_data_key(card_path, &unlocked.data_key, &store.envelope.repo_id)?;
+    clone_from_card(card, destination)
+}
+
+/// Claim a one-time device enrollment invite, add a device credential slot to
+/// the card envelope, and clone the repository using the same data key.
+pub fn clone_repository_with_enrollment<F>(
+    card_path: &Path,
+    destination: &Path,
+    invite_code: &str,
+    device_passphrase: &str,
+    unix_seconds: u64,
+    make_device_kdf: F,
+) -> Result<EnrollmentCloneReport>
+where
+    F: FnOnce() -> crate::crypto::KdfConfig,
+{
+    validate_clone_destination(destination)?;
+    let mut store = CardStore::open(card_path)?;
+    let (data_key, totp_secret, slot) = store.claim_enrollment(
+        invite_code,
+        device_passphrase,
+        unix_seconds,
+        make_device_kdf(),
+    )?;
+    let card = CardRemote::open_with_data_key(card_path, &data_key, &store.envelope.repo_id)?;
+    let clone = clone_from_card(card, destination)?;
+    Ok(EnrollmentCloneReport {
+        clone,
+        slot,
+        totp_secret,
+    })
+}
+
+fn clone_from_card(card: CardRemote, destination: &Path) -> Result<CloneReport> {
+    validate_clone_destination(destination)?;
     fs::create_dir_all(destination)?;
     let local_meta = destination.join(crate::repository::LOCAL_DIR_NAME);
     fs::create_dir_all(&local_meta)?;

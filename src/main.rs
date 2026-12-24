@@ -7,7 +7,8 @@ use zeroize::Zeroizing;
 use frage::crypto::KdfConfig;
 use frage::pull_request::default_author;
 use frage::remote::{
-    check_card, clone_repository, compact_card_with_options, pull_repository_with_options,
+    check_card, clone_repository, clone_repository_with_enrollment,
+    clone_repository_with_recovery_code, compact_card_with_options, pull_repository_with_options,
     push_repository_with_options, recover_card, CardCheckReport, SyncOptions,
 };
 use frage::repository::{
@@ -50,10 +51,31 @@ enum Command {
     Clone {
         card: PathBuf,
         destination: PathBuf,
+        /// Clone using a recovery code instead of passphrase + TOTP.
+        #[arg(long)]
+        recovery_code: Option<String>,
+        /// Claim a one-time device enrollment invite while cloning.
+        #[arg(long)]
+        enroll: Option<String>,
     },
     /// Unlock a card repository and create a local PC session.
     Unlock {
         path: PathBuf,
+    },
+    /// Manage repository recovery codes.
+    Recovery {
+        #[command(subcommand)]
+        action: RecoveryAction,
+    },
+    /// Manage the repository passphrase.
+    Passphrase {
+        #[command(subcommand)]
+        action: PassphraseAction,
+    },
+    /// Manage enrolled devices on a card key envelope.
+    Device {
+        #[command(subcommand)]
+        action: DeviceAction,
     },
     /// Verify a local repository or card repository.
     Check {
@@ -174,6 +196,65 @@ enum Command {
 }
 
 #[derive(Subcommand, Debug)]
+enum RecoveryAction {
+    /// Generate new recovery codes, invalidating all previous codes.
+    Generate {
+        /// Local repository or card path (defaults to the local repository).
+        path: Option<PathBuf>,
+        #[arg(long, default_value_t = 6)]
+        count: usize,
+    },
+    /// Verify a recovery code by unlocking a local repository or card.
+    Unlock {
+        path: PathBuf,
+        /// Recovery code (or set FRAGE_RECOVERY_CODE).
+        #[arg(long)]
+        code: Option<String>,
+    },
+    /// Show the TOTP enrollment secret after unlocking with a recovery code.
+    Totp {
+        /// Local repository or card path (defaults to the local repository).
+        path: Option<PathBuf>,
+        /// Recovery code (or set FRAGE_RECOVERY_CODE).
+        #[arg(long)]
+        code: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PassphraseAction {
+    /// Change the primary passphrase using the current passphrase + TOTP.
+    Change {
+        /// Local repository or card path (defaults to the local repository).
+        path: Option<PathBuf>,
+    },
+    /// Reset the primary passphrase using a recovery code (no TOTP needed).
+    Reset {
+        /// Local repository or card path (defaults to the local repository).
+        path: Option<PathBuf>,
+        /// Recovery code (or set FRAGE_RECOVERY_CODE).
+        #[arg(long)]
+        recovery_code: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DeviceAction {
+    /// Create a short-lived one-time enrollment invite on a card.
+    Invite {
+        card: PathBuf,
+        #[arg(long)]
+        label: String,
+        #[arg(long, default_value_t = 600)]
+        ttl: u64,
+    },
+    /// List enrolled device slots, recovery slots and pending invites.
+    List { card: PathBuf },
+    /// Revoke one enrolled device credential slot.
+    Revoke { card: PathBuf, slot_id: String },
+}
+
+#[derive(Subcommand, Debug)]
 enum BranchAction {
     List,
     Create {
@@ -262,8 +343,16 @@ fn run() -> Result<()> {
         }
         Command::Init { path } => cmd_init(path),
         Command::Format { path, mode } => cmd_format(path, &mode),
-        Command::Clone { card, destination } => cmd_clone(card, destination),
+        Command::Clone {
+            card,
+            destination,
+            recovery_code,
+            enroll,
+        } => cmd_clone(card, destination, recovery_code, enroll),
         Command::Unlock { path } => cmd_unlock(path),
+        Command::Recovery { action } => cmd_recovery(repository.as_deref(), action),
+        Command::Passphrase { action } => cmd_passphrase(repository.as_deref(), action),
+        Command::Device { action } => cmd_device(action),
         Command::Check { path } => cmd_check(path),
         Command::Recover { path } => cmd_recover(path),
         Command::Compact {
@@ -344,21 +433,41 @@ fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
 }
 
 fn read_new_passphrase() -> Result<Zeroizing<String>> {
-    if let Ok(value) = std::env::var("FRAGE_PASSPHRASE") {
+    read_confirmed_new_passphrase(
+        "FRAGE_PASSPHRASE",
+        "New repository passphrase (minimum 12 characters): ",
+        "Repeat repository passphrase: ",
+    )
+}
+
+fn read_confirmed_new_passphrase(
+    env_name: &str,
+    prompt: &str,
+    repeat_prompt: &str,
+) -> Result<Zeroizing<String>> {
+    if let Ok(value) = std::env::var(env_name) {
         if value.chars().count() < 12 {
-            bail!("FRAGE_PASSPHRASE must be at least 12 characters");
+            bail!("{env_name} must be at least 12 characters");
         }
         return Ok(Zeroizing::new(value));
     }
-    let first = prompt_secret("New repository passphrase (minimum 12 characters): ")?;
+    let first = prompt_secret(prompt)?;
     if first.chars().count() < 12 {
         bail!("passphrase must be at least 12 characters");
     }
-    let second = prompt_secret("Repeat repository passphrase: ")?;
+    let second = prompt_secret(repeat_prompt)?;
     if *first != *second {
         bail!("passphrases do not match");
     }
     Ok(first)
+}
+
+fn read_new_passphrase_from_env() -> Result<Zeroizing<String>> {
+    read_confirmed_new_passphrase(
+        "FRAGE_NEW_PASSPHRASE",
+        "New repository passphrase (minimum 12 characters): ",
+        "Repeat new repository passphrase: ",
+    )
 }
 
 fn read_totp_code(prompt: &str) -> Result<String> {
@@ -366,6 +475,45 @@ fn read_totp_code(prompt: &str) -> Result<String> {
         return Ok(value);
     }
     Ok(prompt_secret(prompt)?.to_string())
+}
+
+fn read_code(flag: Option<String>, env_name: &str, flag_name: &str) -> Result<String> {
+    if let Some(value) = flag {
+        return Ok(value);
+    }
+    if let Ok(value) = std::env::var(env_name) {
+        if !value.trim().is_empty() {
+            return Ok(value);
+        }
+    }
+    bail!("missing {flag_name} (pass the flag or set {env_name})")
+}
+
+fn read_optional_code(flag: Option<String>, env_name: &str) -> Option<String> {
+    if let Some(value) = flag {
+        return Some(value);
+    }
+    std::env::var(env_name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+enum RepoLocation {
+    Local(PathBuf),
+    Card(PathBuf),
+}
+
+fn classify_repo_path(repository: Option<&Path>, path: Option<&Path>) -> Result<RepoLocation> {
+    match path {
+        Some(path) => {
+            if path.join(LOCAL_DIR_NAME).join(STATE_FILE_NAME).is_file() {
+                Ok(RepoLocation::Local(path.to_path_buf()))
+            } else {
+                Ok(RepoLocation::Card(path.to_path_buf()))
+            }
+        }
+        None => Ok(RepoLocation::Local(local_root(repository)?)),
+    }
 }
 
 fn local_root(repository: Option<&Path>) -> Result<PathBuf> {
@@ -492,10 +640,7 @@ fn cmd_format(path: PathBuf, mode: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_clone(card: PathBuf, destination: PathBuf) -> Result<()> {
-    let passphrase = read_passphrase("Repository passphrase: ")?;
-    let code = read_totp_code("Current 6-digit TOTP code: ")?;
-    let report = clone_repository(&card, &destination, &passphrase, &code, now_unix())?;
+fn print_clone_report(report: &frage::remote::CloneReport, destination: &Path) {
     let repo = &report.repository;
     println!("Cloned Frage repository.");
     println!("  Repository ID:     {}", repo.state.repo_id);
@@ -504,7 +649,294 @@ fn cmd_clone(card: PathBuf, destination: PathBuf) -> Result<()> {
     println!("  Objects fetched:   {}", report.objects_fetched);
     println!("  Card generation:   {}", report.generation);
     println!("  Card remote:       sd");
+}
+
+fn print_totp_secret(secret: &[u8]) {
+    println!();
+    println!("Repository TOTP secret (shown once; add it to your authenticator):");
+    println!("  Secret: {}", totp::encode_secret(secret));
+    println!("  URI:    {}", totp::otpauth_uri("Frage:card", secret));
+    println!();
+}
+
+fn cmd_clone(
+    card: PathBuf,
+    destination: PathBuf,
+    recovery_code: Option<String>,
+    enroll: Option<String>,
+) -> Result<()> {
+    let recovery_code = read_optional_code(recovery_code, "FRAGE_RECOVERY_CODE");
+    let enroll = read_optional_code(enroll, "FRAGE_ENROLLMENT_CODE");
+    if recovery_code.is_some() && enroll.is_some() {
+        bail!("use either --recovery-code or --enroll, not both");
+    }
+    let now = now_unix();
+    if let Some(invite) = enroll {
+        let device_passphrase = read_confirmed_new_passphrase(
+            "FRAGE_NEW_PASSPHRASE",
+            "New device passphrase (minimum 12 characters): ",
+            "Repeat new device passphrase: ",
+        )?;
+        let report = clone_repository_with_enrollment(
+            &card,
+            &destination,
+            &invite,
+            &device_passphrase,
+            now,
+            KdfConfig::generate,
+        )?;
+        print_clone_report(&report.clone, &destination);
+        println!("  Device slot:       {}", report.slot.id);
+        println!("  Device label:      {}", report.slot.label);
+        println!();
+        println!("This PC can now unlock with its device passphrase + TOTP.");
+        print_totp_secret(&report.totp_secret);
+        return Ok(());
+    }
+    if let Some(code) = recovery_code {
+        let report = clone_repository_with_recovery_code(&card, &destination, &code, now)?;
+        print_clone_report(&report, &destination);
+        println!();
+        println!("Cloned using a recovery code. The local envelope still has the card's");
+        println!("primary passphrase; use `frage passphrase reset` with a recovery code");
+        println!("to set a new passphrase for this card.");
+        return Ok(());
+    }
+    let passphrase = read_passphrase("Repository passphrase: ")?;
+    let code = read_totp_code("Current 6-digit TOTP code: ")?;
+    let report = clone_repository(&card, &destination, &passphrase, &code, now)?;
+    print_clone_report(&report, &destination);
     Ok(())
+}
+
+fn cmd_recovery(repository: Option<&Path>, action: RecoveryAction) -> Result<()> {
+    let now = now_unix();
+    match action {
+        RecoveryAction::Generate { path, count } => {
+            let codes = match classify_repo_path(repository, path.as_deref())? {
+                RepoLocation::Local(root) => {
+                    let passphrase = read_passphrase("Repository passphrase: ")?;
+                    let code = read_totp_code("Current 6-digit TOTP code: ")?;
+                    let mut repo = Repository::open(&root, &passphrase, &code, now)?;
+                    repo.generate_recovery_codes(count, now, KdfConfig::generate)?
+                }
+                RepoLocation::Card(card) => {
+                    let passphrase = read_passphrase("Repository passphrase: ")?;
+                    let code = read_totp_code("Current 6-digit TOTP code: ")?;
+                    let mut store = CardStore::open(&card)?;
+                    store.generate_recovery_codes(
+                        &passphrase,
+                        &code,
+                        count,
+                        now,
+                        KdfConfig::generate,
+                    )?
+                }
+            };
+            println!("Generated {} recovery code(s).", codes.len());
+            println!(
+                "Each code unlocks without TOTP until new codes are generated, and all are shown only now."
+            );
+            println!(
+                "Generating new codes invalidates every previous recovery code in this envelope."
+            );
+            println!();
+            for code in codes {
+                println!("{code}");
+            }
+            Ok(())
+        }
+        RecoveryAction::Unlock { path, code } => {
+            let code = read_code(code, "FRAGE_RECOVERY_CODE", "--code")?;
+            match classify_repo_path(repository, Some(&path))? {
+                RepoLocation::Local(root) => {
+                    let repo = Repository::open_with_recovery_code(&root, &code, now)?;
+                    println!("Recovery code accepted for local repository.");
+                    println!("  Repository ID:   {}", repo.state.repo_id);
+                    println!("  Head branch:     {}", repo.state.head);
+                    println!(
+                        "  Data key check:  {}",
+                        frage::envelope::key_check_value(&repo.data_key)
+                    );
+                }
+                RepoLocation::Card(card) => {
+                    let store = CardStore::open(&card)?;
+                    let unlocked = store.unlock_with_recovery_code(&code, now)?;
+                    println!("Recovery code accepted for card repository.");
+                    println!("  Repository ID:   {}", store.envelope.repo_id);
+                    println!("  Generation:      {}", unlocked.superblock.generation);
+                    println!(
+                        "  Data key check:  {}",
+                        frage::envelope::key_check_value(&unlocked.data_key)
+                    );
+                }
+            }
+            Ok(())
+        }
+        RecoveryAction::Totp { path, code } => {
+            let code = read_code(code, "FRAGE_RECOVERY_CODE", "--code")?;
+            let secret = match classify_repo_path(repository, path.as_deref())? {
+                RepoLocation::Local(root) => {
+                    Repository::open_with_recovery_code(&root, &code, now)?.decrypt_totp_secret()?
+                }
+                RepoLocation::Card(card) => {
+                    let store = CardStore::open(&card)?;
+                    let unlocked = store.unlock_with_recovery_code(&code, now)?;
+                    unlocked
+                        .store
+                        .envelope
+                        .decrypt_totp_secret(&unlocked.data_key)?
+                }
+            };
+            print_totp_secret(&secret);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_passphrase(repository: Option<&Path>, action: PassphraseAction) -> Result<()> {
+    let now = now_unix();
+    match action {
+        PassphraseAction::Change { path } => {
+            let old_passphrase = read_passphrase("Current repository passphrase: ")?;
+            let totp_code = read_totp_code("Current 6-digit TOTP code: ")?;
+            let new_passphrase = read_new_passphrase_from_env()?;
+            match classify_repo_path(repository, path.as_deref())? {
+                RepoLocation::Local(root) => {
+                    let mut repo = Repository::open(&root, &old_passphrase, &totp_code, now)?;
+                    repo.change_passphrase(
+                        &old_passphrase,
+                        &totp_code,
+                        &new_passphrase,
+                        now,
+                        KdfConfig::generate(),
+                    )?;
+                }
+                RepoLocation::Card(card) => {
+                    let mut store = CardStore::open(&card)?;
+                    store.change_passphrase(
+                        &old_passphrase,
+                        &totp_code,
+                        &new_passphrase,
+                        now,
+                        KdfConfig::generate(),
+                    )?;
+                }
+            }
+            println!(
+                "Passphrase changed. Recovery codes, device slots and TOTP secret were preserved."
+            );
+            Ok(())
+        }
+        PassphraseAction::Reset {
+            path,
+            recovery_code,
+        } => {
+            let recovery_code = read_code(recovery_code, "FRAGE_RECOVERY_CODE", "--recovery-code")?;
+            let new_passphrase = read_new_passphrase_from_env()?;
+            match classify_repo_path(repository, path.as_deref())? {
+                RepoLocation::Local(root) => {
+                    let mut repo = Repository::open_with_recovery_code(&root, &recovery_code, now)?;
+                    repo.reset_passphrase_with_recovery_code(
+                        &recovery_code,
+                        &new_passphrase,
+                        now,
+                        KdfConfig::generate(),
+                    )?;
+                }
+                RepoLocation::Card(card) => {
+                    let mut store = CardStore::open(&card)?;
+                    store.reset_passphrase_with_recovery_code(
+                        &recovery_code,
+                        &new_passphrase,
+                        now,
+                        KdfConfig::generate(),
+                    )?;
+                }
+            }
+            println!("Passphrase reset using a recovery code.");
+            println!("The old passphrase no longer unlocks the primary slot; recovery codes and devices are unchanged.");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_device(action: DeviceAction) -> Result<()> {
+    let now = now_unix();
+    match action {
+        DeviceAction::Invite { card, label, ttl } => {
+            if ttl == 0 || ttl > 86_400 {
+                bail!("enrollment invite lifetime must be between 1 and 86400 seconds");
+            }
+            let passphrase = read_passphrase("Repository passphrase: ")?;
+            let code = read_totp_code("Current 6-digit TOTP code: ")?;
+            let mut store = CardStore::open(&card)?;
+            let invite = store.create_enrollment_grant(
+                &passphrase,
+                &code,
+                &label,
+                ttl,
+                now,
+                KdfConfig::generate,
+            )?;
+            println!("Enrollment invite created for device '{label}'.");
+            println!("  Invite code: {invite}");
+            println!(
+                "  Expires at:  {} (unix time, in {} seconds)",
+                now + ttl,
+                ttl
+            );
+            println!(
+                "  This one-time code is consumed by `frage clone <card> <dir> --enroll <code>`."
+            );
+            Ok(())
+        }
+        DeviceAction::List { card } => {
+            let passphrase = read_passphrase("Repository passphrase: ")?;
+            let code = read_totp_code("Current 6-digit TOTP code: ")?;
+            let store = CardStore::open(&card)?;
+            let _unlocked = store.unlock(&passphrase, &code, now)?;
+            let envelope = &store.envelope;
+            println!("Key envelope for repository {}", envelope.repo_id);
+            println!("  Primary passphrase slot: present");
+            println!("  Device slots:            {}", envelope.device_slots.len());
+            for slot in &envelope.device_slots {
+                println!(
+                    "    - {}  label='{}'  created_at={}",
+                    slot.id, slot.label, slot.created_at
+                );
+            }
+            println!(
+                "  Recovery code slots:     {}",
+                envelope.recovery_codes.len()
+            );
+            let pending: Vec<_> = envelope
+                .enrollment_grants
+                .iter()
+                .filter(|grant| grant.expires_at > now)
+                .collect();
+            println!("  Pending invites:         {}", pending.len());
+            for grant in pending {
+                println!(
+                    "    - {}  label='{}'  expires_at={}",
+                    grant.id, grant.label, grant.expires_at
+                );
+            }
+            Ok(())
+        }
+        DeviceAction::Revoke { card, slot_id } => {
+            let passphrase = read_passphrase("Repository passphrase: ")?;
+            let code = read_totp_code("Current 6-digit TOTP code: ")?;
+            let mut store = CardStore::open(&card)?;
+            store.revoke_device(&passphrase, &code, &slot_id, now)?;
+            println!("Revoked device slot {slot_id}.");
+            println!("That device passphrase can no longer unlock the card envelope; the");
+            println!(
+                "primary passphrase and other slots remain. Already-copied data cannot be erased."
+            );
+            Ok(())
+        }
+    }
 }
 
 fn cmd_unlock(path: PathBuf) -> Result<()> {

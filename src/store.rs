@@ -12,6 +12,14 @@ pub const METADATA_LOG_DIR: &str = "METADATA_LOG";
 pub const METADATA_MIRROR_DIR: &str = "METADATA_MIRROR";
 pub const CONTENT_SEGMENTS_DIR: &str = "CONTENT_SEGMENTS";
 
+/// Result of claiming an enrollment invite on a card: data key, TOTP secret
+/// and the new device slot.
+pub type ClaimedDevice = (
+    Zeroizing<[u8; KEY_LEN]>,
+    Zeroizing<Vec<u8>>,
+    crate::envelope::DeviceSlot,
+);
+
 /// A file-mode Frage card repository.
 #[derive(Clone, Debug)]
 pub struct CardStore {
@@ -96,6 +104,23 @@ impl CardStore {
         unix_seconds: u64,
     ) -> Result<UnlockedCard> {
         let data_key = self.envelope.unlock(passphrase, totp_code, unix_seconds)?;
+        self.unlocked_with_data_key(data_key)
+    }
+
+    /// Unlock using a one-time recovery code. Recovery codes do not require
+    /// the TOTP code.
+    pub fn unlock_with_recovery_code(
+        &self,
+        recovery_code: &str,
+        unix_seconds: u64,
+    ) -> Result<UnlockedCard> {
+        let data_key = self
+            .envelope
+            .unlock_with_recovery_code(recovery_code, unix_seconds)?;
+        self.unlocked_with_data_key(data_key)
+    }
+
+    fn unlocked_with_data_key(&self, data_key: Zeroizing<[u8; KEY_LEN]>) -> Result<UnlockedCard> {
         let (superblock, superblock_slot) =
             superblock::load_best(&self.repo_dir, &data_key, &self.envelope.repo_id)?;
         Ok(UnlockedCard {
@@ -104,6 +129,148 @@ impl CardStore {
             superblock,
             superblock_slot,
         })
+    }
+
+    /// Replace the key envelope on the card (both copies) after verifying it
+    /// reads back identically.
+    pub fn write_envelope(&mut self, envelope: KeyEnvelope) -> Result<()> {
+        envelope.validate()?;
+        if envelope.repo_id != self.envelope.repo_id {
+            bail!("refusing to replace key envelope with one for a different repository");
+        }
+        envelope.write_copies(&self.repo_dir)?;
+        let reloaded = KeyEnvelope::load(&self.repo_dir)?;
+        if reloaded != envelope {
+            bail!("key envelope read-back verification failed");
+        }
+        self.envelope = envelope;
+        Ok(())
+    }
+
+    /// Generate replacement recovery codes on the card. All previous recovery
+    /// codes stop working once the updated envelope is written.
+    pub fn generate_recovery_codes<F>(
+        &mut self,
+        passphrase: &str,
+        totp_code: &str,
+        count: usize,
+        unix_seconds: u64,
+        make_kdf: F,
+    ) -> Result<Vec<String>>
+    where
+        F: FnMut() -> KdfConfig,
+    {
+        let unlocked = self.unlock(passphrase, totp_code, unix_seconds)?;
+        let (updated, codes) = self.envelope.with_new_recovery_codes(
+            &unlocked.data_key,
+            unix_seconds,
+            make_kdf,
+            count,
+        )?;
+        self.write_envelope(updated)?;
+        Ok(codes)
+    }
+
+    /// Rewrap the primary passphrase slot with a new passphrase and fresh KDF
+    /// salt. Device slots, recovery codes and the TOTP secret are preserved.
+    pub fn change_passphrase(
+        &mut self,
+        old_passphrase: &str,
+        totp_code: &str,
+        new_passphrase: &str,
+        unix_seconds: u64,
+        new_kdf: KdfConfig,
+    ) -> Result<()> {
+        let updated = self.envelope.change_passphrase(
+            old_passphrase,
+            totp_code,
+            new_passphrase,
+            unix_seconds,
+            new_kdf,
+        )?;
+        self.write_envelope(updated)
+    }
+
+    /// Reset the primary passphrase using a recovery code. The TOTP code is
+    /// not required because possession of the recovery code already unwraps
+    /// the data key.
+    pub fn reset_passphrase_with_recovery_code(
+        &mut self,
+        recovery_code: &str,
+        new_passphrase: &str,
+        unix_seconds: u64,
+        new_kdf: KdfConfig,
+    ) -> Result<()> {
+        let data_key = self
+            .envelope
+            .unlock_with_recovery_code(recovery_code, unix_seconds)?;
+        let updated =
+            self.envelope
+                .reset_passphrase_with_data_key(&data_key, new_passphrase, new_kdf)?;
+        self.write_envelope(updated)
+    }
+
+    /// Create a short-lived one-time device enrollment invite in the card key
+    /// envelope. Requires an already-enrolled passphrase/device credential and
+    /// TOTP.
+    pub fn create_enrollment_grant<F>(
+        &mut self,
+        passphrase: &str,
+        totp_code: &str,
+        label: &str,
+        ttl_seconds: u64,
+        unix_seconds: u64,
+        make_kdf: F,
+    ) -> Result<String>
+    where
+        F: FnOnce() -> KdfConfig,
+    {
+        let unlocked = self.unlock(passphrase, totp_code, unix_seconds)?;
+        let (updated, invite) = self.envelope.with_enrollment_grant(
+            &unlocked.data_key,
+            unix_seconds,
+            label,
+            ttl_seconds,
+            make_kdf,
+        )?;
+        self.write_envelope(updated)?;
+        Ok(invite)
+    }
+
+    /// Claim a one-time device enrollment invite, add a device passphrase slot
+    /// to the card envelope and return the data key and TOTP secret for the
+    /// new PC clone.
+    pub fn claim_enrollment(
+        &mut self,
+        invite_code: &str,
+        device_passphrase: &str,
+        unix_seconds: u64,
+        device_kdf: KdfConfig,
+    ) -> Result<ClaimedDevice> {
+        let (updated, data_key, totp_secret, slot) = self.envelope.claim_enrollment(
+            invite_code,
+            device_passphrase,
+            device_kdf,
+            unix_seconds,
+        )?;
+        self.write_envelope(updated)?;
+        Ok((data_key, totp_secret, slot))
+    }
+
+    /// Remove an enrolled device credential slot. Requires an existing
+    /// passphrase/device credential and TOTP; the primary passphrase slot
+    /// always remains.
+    pub fn revoke_device(
+        &mut self,
+        passphrase: &str,
+        totp_code: &str,
+        slot_id: &str,
+        unix_seconds: u64,
+    ) -> Result<()> {
+        let unlocked = self.unlock(passphrase, totp_code, unix_seconds)?;
+        drop(unlocked);
+        let updated = self.envelope.without_device_slot(slot_id)?;
+        self.write_envelope(updated)
     }
 }
 

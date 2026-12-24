@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use frage::crypto::KdfConfig;
 use frage::remote::{
-    check_card, clone_repository, compact_card, compact_card_with_options, pull_repository,
+    check_card, clone_repository, clone_repository_with_enrollment,
+    clone_repository_with_recovery_code, compact_card, compact_card_with_options, pull_repository,
     pull_repository_with_options, push_repository, push_repository_with_options, recover_card,
     CardRemote, SyncOptions,
 };
@@ -2095,4 +2096,302 @@ fn compaction_can_keep_previous_generation_for_recovery() {
     assert!(card_view.metadata.objects.contains_key(&temp_commit));
     drop(card_view);
     assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_ok());
+}
+
+#[test]
+fn local_recovery_codes_reset_and_passphrase_change() {
+    let root = TempDir::new("local-recovery");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+    write(&root.path, "a.txt", "a\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    let head = repo.commit("a", "alice").unwrap();
+    let now = now_unix();
+
+    let codes = repo
+        .generate_recovery_codes(2, now, KdfConfig::for_tests)
+        .unwrap();
+    assert_eq!(codes.len(), 2);
+    assert!(codes[0].starts_with("FRAGE-REC-"));
+    assert_ne!(codes[0], codes[1]);
+
+    let reopened = Repository::open_with_recovery_code(&root.path, &codes[0], now).unwrap();
+    assert_eq!(*reopened.data_key, *repo.data_key);
+    assert_eq!(reopened.state.branches.get("main"), Some(&head));
+    let decrypted = reopened.decrypt_totp_secret().unwrap();
+    assert_eq!(*decrypted, secret[..]);
+    assert!(
+        Repository::open_with_recovery_code(&root.path, "FRAGE-REC-00000000-deadbeef", now)
+            .is_err()
+    );
+
+    // Reset the primary passphrase without TOTP using a recovery code.
+    repo.reset_passphrase_with_recovery_code(
+        &codes[0],
+        "reset local passphrase 123",
+        now,
+        KdfConfig::for_tests(),
+    )
+    .unwrap();
+    assert!(Repository::open(&root.path, PASSPHRASE, &code(&secret), now).is_err());
+    let reopened = Repository::open(
+        &root.path,
+        "reset local passphrase 123",
+        &code(&secret),
+        now,
+    )
+    .unwrap();
+    assert_eq!(*reopened.data_key, *repo.data_key);
+    // Recovery codes and TOTP secret survive the reset.
+    assert_eq!(
+        *Repository::open_with_recovery_code(&root.path, &codes[1], now)
+            .unwrap()
+            .data_key,
+        *repo.data_key
+    );
+    assert_eq!(*reopened.decrypt_totp_secret().unwrap(), secret[..]);
+
+    // Change passphrase with old passphrase + TOTP.
+    let mut reopened = Repository::open(
+        &root.path,
+        "reset local passphrase 123",
+        &code(&secret),
+        now,
+    )
+    .unwrap();
+    reopened
+        .change_passphrase(
+            "reset local passphrase 123",
+            &code(&secret),
+            "final local passphrase 456",
+            now,
+            KdfConfig::for_tests(),
+        )
+        .unwrap();
+    assert!(Repository::open(
+        &root.path,
+        "reset local passphrase 123",
+        &code(&secret),
+        now
+    )
+    .is_err());
+    assert!(Repository::open(
+        &root.path,
+        "final local passphrase 456",
+        &code(&secret),
+        now
+    )
+    .is_ok());
+    assert!(reopened
+        .change_passphrase(
+            "wrong old passphrase",
+            &code(&secret),
+            "another passphrase 789",
+            now,
+            KdfConfig::for_tests(),
+        )
+        .is_err());
+
+    // Rotating recovery codes invalidates all old codes.
+    let rotated = reopened
+        .generate_recovery_codes(1, now, KdfConfig::for_tests)
+        .unwrap();
+    assert!(Repository::open_with_recovery_code(&root.path, &codes[0], now).is_err());
+    assert!(Repository::open_with_recovery_code(&root.path, &codes[1], now).is_err());
+    assert_eq!(
+        *Repository::open_with_recovery_code(&root.path, &rotated[0], now)
+            .unwrap()
+            .data_key,
+        *repo.data_key
+    );
+}
+
+#[test]
+fn card_recovery_codes_reset_and_passphrase_change() {
+    let card = TempDir::new("card-recovery");
+    let pc = TempDir::new("card-recovery-pc");
+    let recovered_pc = TempDir::new("card-recovery-clone");
+    let secret = totp::generate_secret();
+    let _card_repo = init_card(&card, &secret);
+    let now = now_unix();
+    let mut repo = clone_repository(&card.path, &pc.path, PASSPHRASE, &code(&secret), now)
+        .unwrap()
+        .repository;
+    write(&pc.path, "a.txt", "a\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    repo.commit("a", "alice").unwrap();
+    push_repository(&mut repo, &card.path, PASSPHRASE, &code(&secret), now).unwrap();
+
+    let mut store = CardStore::open(&card.path).unwrap();
+    let codes = store
+        .generate_recovery_codes(PASSPHRASE, &code(&secret), 2, now, KdfConfig::for_tests)
+        .unwrap();
+    assert_eq!(codes.len(), 2);
+    let unlocked = store.unlock_with_recovery_code(&codes[0], now).unwrap();
+    let via_pass = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now).unwrap();
+    assert_eq!(*unlocked.data_key, *via_pass.data_key);
+    drop(via_pass);
+
+    let report =
+        clone_repository_with_recovery_code(&card.path, &recovered_pc.path, &codes[1], now)
+            .unwrap();
+    assert_eq!(read(&recovered_pc.path, "a.txt"), "a\n");
+    assert_eq!(report.objects_fetched, 3);
+
+    let mut store = CardStore::open(&card.path).unwrap();
+    store
+        .change_passphrase(
+            PASSPHRASE,
+            &code(&secret),
+            "new card passphrase 123",
+            now,
+            KdfConfig::for_tests(),
+        )
+        .unwrap();
+    assert!(CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now).is_err());
+    let changed =
+        CardRemote::open(&card.path, "new card passphrase 123", &code(&secret), now).unwrap();
+    assert_eq!(*changed.data_key, *unlocked.data_key);
+    drop(changed);
+    // Recovery codes survive a passphrase change.
+    let via_recovery = CardStore::open(&card.path)
+        .unwrap()
+        .unlock_with_recovery_code(&codes[0], now)
+        .unwrap();
+    assert_eq!(*via_recovery.data_key, *unlocked.data_key);
+    drop(unlocked);
+
+    let mut store = CardStore::open(&card.path).unwrap();
+    store
+        .reset_passphrase_with_recovery_code(
+            &codes[0],
+            "reset card passphrase 456",
+            now,
+            KdfConfig::for_tests(),
+        )
+        .unwrap();
+    assert!(CardRemote::open(&card.path, "new card passphrase 123", &code(&secret), now).is_err());
+    assert!(CardRemote::open(&card.path, "reset card passphrase 456", &code(&secret), now).is_ok());
+    assert!(CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now).is_err());
+    assert!(check_card(&card.path, "reset card passphrase 456", &code(&secret), now).is_ok());
+    // Rotate recovery codes; old ones fail even though passphrase reset kept them.
+    let mut store = CardStore::open(&card.path).unwrap();
+    let new_codes = store
+        .generate_recovery_codes(
+            "reset card passphrase 456",
+            &code(&secret),
+            1,
+            now,
+            KdfConfig::for_tests,
+        )
+        .unwrap();
+    let store = CardStore::open(&card.path).unwrap();
+    assert!(store.unlock_with_recovery_code(&codes[0], now).is_err());
+    assert!(store.unlock_with_recovery_code(&new_codes[0], now).is_ok());
+}
+
+#[test]
+fn device_enrollment_invite_claim_expiry_and_revoke() {
+    let card = TempDir::new("enroll");
+    let pc1 = TempDir::new("enroll-pc1");
+    let pc2 = TempDir::new("enroll-pc2");
+    let pc3 = TempDir::new("enroll-pc3");
+    let expired_pc = TempDir::new("enroll-expired-pc");
+    let secret = totp::generate_secret();
+    let _card_repo = init_card(&card, &secret);
+    let now = now_unix();
+    let mut repo1 = clone_repository(&card.path, &pc1.path, PASSPHRASE, &code(&secret), now)
+        .unwrap()
+        .repository;
+    write(&pc1.path, "a.txt", "a\n");
+    repo1.add_paths(&["a.txt".to_string()]).unwrap();
+    repo1.commit("a", "alice").unwrap();
+    push_repository(&mut repo1, &card.path, PASSPHRASE, &code(&secret), now).unwrap();
+
+    let mut store = CardStore::open(&card.path).unwrap();
+    let invite = store
+        .create_enrollment_grant(PASSPHRASE, &code(&secret), "laptop-2", 60, now, || {
+            KdfConfig::for_tests()
+        })
+        .unwrap();
+    assert!(invite.starts_with("FRAGE-ENROLL-"));
+
+    const DEVICE_PASS: &str = "device two passphrase";
+    let report = clone_repository_with_enrollment(
+        &card.path,
+        &pc2.path,
+        &invite,
+        DEVICE_PASS,
+        now + 1,
+        KdfConfig::for_tests,
+    )
+    .unwrap();
+    assert_eq!(report.slot.label, "laptop-2");
+    assert_eq!(*report.totp_secret, secret[..]);
+    assert_eq!(read(&pc2.path, "a.txt"), "a\n");
+
+    // The device credential works for both card and local unlocks.
+    let card_via_device = CardRemote::open(&card.path, DEVICE_PASS, &code(&secret), now + 2);
+    assert!(card_via_device.is_ok());
+    assert!(Repository::open(&pc2.path, DEVICE_PASS, &code(&secret), now + 2).is_ok());
+    assert!(CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now + 2).is_ok());
+
+    // The one-time invite is consumed.
+    let err = clone_repository_with_enrollment(
+        &card.path,
+        &pc3.path,
+        &invite,
+        "device three passphrase",
+        now + 2,
+        KdfConfig::for_tests,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        format!("{err:#}").contains("already used")
+            || format!("{err:#}").contains("not recognized")
+    );
+    assert!(!pc3.path.join(".frage").exists());
+
+    // Expired invites are refused.
+    let mut store = CardStore::open(&card.path).unwrap();
+    let expired_invite = store
+        .create_enrollment_grant(
+            PASSPHRASE,
+            &code(&secret),
+            "stale-device",
+            5,
+            now + 3,
+            KdfConfig::for_tests,
+        )
+        .unwrap();
+    let err = clone_repository_with_enrollment(
+        &card.path,
+        &expired_pc.path,
+        &expired_invite,
+        "stale device passphrase",
+        now + 10,
+        KdfConfig::for_tests,
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{err:#}").contains("expired"));
+    assert!(!expired_pc.path.join(".frage").exists());
+
+    // Revoking the device slot stops that device from unlocking, while the
+    // primary passphrase still works.
+    let mut store = CardStore::open(&card.path).unwrap();
+    store
+        .revoke_device(PASSPHRASE, &code(&secret), &report.slot.id, now + 5)
+        .unwrap();
+    assert!(CardRemote::open(&card.path, DEVICE_PASS, &code(&secret), now + 5).is_err());
+    assert!(CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now + 5).is_ok());
+    // A local clone carries its own envelope copy, so revoking the card slot
+    // cannot erase or remotely lock data already copied to that PC.
+    assert!(Repository::open(&pc2.path, DEVICE_PASS, &code(&secret), now + 5).is_ok());
+    let err = store
+        .revoke_device(PASSPHRASE, &code(&secret), &report.slot.id, now + 5)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not found"));
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now + 5).is_ok());
 }
