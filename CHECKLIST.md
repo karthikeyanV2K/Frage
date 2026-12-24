@@ -39,7 +39,9 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Push: new objects -> segments -> metadata log/mirror -> superblock
 - [x] Read-back verification before commit (segments, metadata copies, superblocks)
 - [x] Pull / clone of missing objects
-- [x] Fast-forward enforcement and divergent-history protection
+- [x] Fast-forward enforcement and divergent-history protection by default; `push --force` / `pull --force` reconcile diverged/ahead branches and force resolves branch deletion conflicts (tags immutable, checked-out branch never deleted, dirty pull refused)
+- [x] Local object-store compaction (`frage compact --local`) removing unreachable objects while keeping branches/tags/merged PR commits/staged index blobs
+- [x] Recovery codes, passphrase change, key rotation, device enrollment (not implemented yet — remaining deferred items)
 - [x] Rollback detection against the local per-card highest generation baseline, with `--accept-rollback` override on `push`/`pull`/`sync`
 - [x] Branch/tag deletion propagation via local pending tombstones and card metadata tombstones, recreation clears tombstones, deletion conflicts rejected
 - [x] Crash-safe segment publication: new segments staged as `.FRAGE.part`, read-back verified, promoted before metadata; staged files removed on failure and stale partials cleaned after validation
@@ -47,7 +49,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] `frage push`, `frage pull`, `frage sync`
 - [x] `frage check` deep verification of segments/metadata/objects
 - [x] `frage recover` from older valid metadata generation, repairing metadata copies, superblocks and one corrupt key-envelope copy
-- [x] `frage compact` — strict pre-check, reachability pruning (branches/tags/merged PR merge commits), staged segment rewrite, new metadata generation, old metadata/segment/partial cleanup (tested)
+- [x] `frage compact` — strict pre-check, reachability pruning (branches/tags/merged PR merge commits), staged segment rewrite, new metadata generation, old metadata/segment/partial cleanup (tested); `--keep-previous` retains prior generation/segments for recovery
 
 ## 3. Pull requests and reviews
 
@@ -66,7 +68,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Local server at `127.0.0.1` (`frage serve --port 7070`)
 - [x] Token/cookie session authentication (one-time login URL, HttpOnly SameSite=Strict cookie, local session store, logout revokes token)
 - [x] Repository overview, branches/tags, commits, commit diff, tree/blob, PR pages
-- [~] Write actions through browser: PR comment/review/merge/close implemented with `--allow-write` + CSRF; file editing and commits remain CLI-only (documented)
+- [x] Write actions through browser: PR comment/review/merge/close, file create/edit/delete staging, commit and card push implemented with `--allow-write` + CSRF; path normalization and `.frage/` protection; web push uses local data key; binary/large files CLI-only (tested)
 - [x] HTML escaping and restrictive Content-Security-Policy headers
 
 ## 5. Security, corruption defense, DLP
@@ -90,14 +92,18 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 
 - [x] Tests for crypto, TOTP, session, objects, trees, merge (unit tests for TOTP/session/web transport + integration tests for crypto/object/tree/merge paths)
 - [x] Integration tests for local workflow (including linear rebase), clone, push, pull, PR, recovery, divergence, corruption fallback and web UI
-- [x] `cargo test` passes (9 library unit tests + 7 foundation + 13 workflow + 2 web + 3 CLI end-to-end = 34 tests)
+- [x] `cargo test` passes (9 library unit tests + 7 foundation + 16 workflow + 3 web + 3 CLI end-to-end = 38 tests)
 - [x] `cargo clippy --all-targets` clean
 - [x] README updated with working command reference, storage/data model, security notes and limitations
 
 ## 8. Deferred (not in v0.1 checklist)
 
-- [ ] Divergent-branch reconciliation (diverged branches are currently refused; also no force-push after rebasing a pushed branch)
+- [x] Divergent-branch reconciliation via `--force` push/pull (including conflicting branch deletion resolution with card tombstone)
+- [x] Web file editing / commit / push actions
+- [x] Local object-store compaction
+- [x] Card compaction keeping previous generation for recovery fallback
 - [ ] Raw-device storage backend with explicit destructive safeguards
 - [ ] Device enrollment (per-PC keys approved by existing device + admin TOTP)
 - [ ] Recovery codes, passphrase change, key rotation
-- [ ] Web file editing / commit / push actions
+- [ ] Content chunk deduplication
+- [ ] Interactive merge/rebase conflict resolution (`--continue`/`--abort`)

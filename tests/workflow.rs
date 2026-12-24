@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use frage::crypto::KdfConfig;
 use frage::remote::{
-    check_card, clone_repository, compact_card, pull_repository, pull_repository_with_options,
-    push_repository, recover_card, CardRemote, SyncOptions,
+    check_card, clone_repository, compact_card, compact_card_with_options, pull_repository,
+    pull_repository_with_options, push_repository, push_repository_with_options, recover_card,
+    CardRemote, SyncOptions,
 };
 use frage::repository::{MergeOutcome, ObjectKind, PullRequestState, RebaseOutcome, Repository};
 use frage::store::CardStore;
@@ -1060,6 +1061,7 @@ fn rollback_to_older_card_generation_is_rejected_until_accepted() {
         now_unix(),
         SyncOptions {
             accept_rollback: true,
+            force: false,
         },
     )
     .unwrap();
@@ -1774,4 +1776,323 @@ fn compaction_refuses_damaged_card_without_modifying_it() {
         "unexpected error: {err:#}"
     );
     assert_eq!(snapshot_tree(&card_repo), before);
+}
+
+#[test]
+fn force_push_and_pull_reconcile_divergent_branches() {
+    let card = TempDir::new("force-divergent");
+    let pc1 = TempDir::new("force-divergent-pc1");
+    let pc2 = TempDir::new("force-divergent-pc2");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+    let mut repo1 = clone_repository(
+        &card.path,
+        &pc1.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+    let mut repo2 = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap()
+    .repository;
+
+    write(&pc1.path, "f1.txt", "f1\n");
+    repo1.add_paths(&[".".to_string()]).unwrap();
+    let base_commit = repo1.commit("base", "alice").unwrap();
+    assert!(!base_commit.is_empty());
+    repo1.create_branch("feature", None).unwrap();
+    let pushed = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(pushed.generation, 2);
+    pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+
+    // Diverge main on both PCs.
+    write(&pc1.path, "local.txt", "local\n");
+    repo1.add_paths(&["local.txt".to_string()]).unwrap();
+    let local_commit = repo1.commit("local only", "alice").unwrap();
+    write(&pc2.path, "remote.txt", "remote\n");
+    repo2.add_paths(&["remote.txt".to_string()]).unwrap();
+    let remote_commit = repo2.commit("remote win", "bob").unwrap();
+    assert!(!remote_commit.is_empty());
+    push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+
+    let force = SyncOptions {
+        accept_rollback: false,
+        force: true,
+    };
+    let card_before = snapshot_tree(&card_repo);
+    let err = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("cannot be pushed"));
+    assert_eq!(snapshot_tree(&card_repo), card_before);
+
+    let force_push = push_repository_with_options(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+        force,
+    )
+    .unwrap();
+    assert_eq!(force_push.generation, 4);
+    let card_view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(card_view.metadata.branches.get("main"), Some(&local_commit));
+    drop(card_view);
+
+    // PC2 is still on its own remote_commit, which diverged from the forced
+    // card history; a plain pull must fail and leave PC2 unchanged.
+    let err = pull_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("diverged"));
+    assert_eq!(repo2.state.branches.get("main"), Some(&remote_commit));
+
+    let force_pull = pull_repository_with_options(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+        force,
+    )
+    .unwrap();
+    assert_eq!(force_pull.branches_updated, 1);
+    assert_eq!(repo2.state.branches.get("main"), Some(&local_commit));
+    assert_eq!(read(&pc2.path, "local.txt"), "local\n");
+    assert!(!pc2.path.join("remote.txt").exists());
+    assert!(repo2.check_local().is_ok());
+
+    // A conflicting pending branch deletion is also reconciled with --force.
+    repo1.delete_branch("feature").unwrap();
+    repo2.switch_branch("feature").unwrap();
+    write(&pc2.path, "feature.txt", "feature\n");
+    repo2.add_paths(&["feature.txt".to_string()]).unwrap();
+    let newer_feature = repo2.commit("feature win", "bob").unwrap();
+    repo2.switch_branch("main").unwrap();
+    push_repository(
+        &mut repo2,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+
+    let card_before = snapshot_tree(&card_repo);
+    let err = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("deleted locally"));
+    assert_eq!(snapshot_tree(&card_repo), card_before);
+
+    let force_push = push_repository_with_options(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+        force,
+    )
+    .unwrap();
+    assert_eq!(force_push.branches_deleted, 1);
+    let card_view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert!(!card_view.metadata.branches.contains_key("feature"));
+    assert_eq!(
+        card_view
+            .metadata
+            .deleted_branches
+            .get("feature")
+            .map(|tombstone| tombstone.commit.as_str()),
+        Some(newer_feature.as_str())
+    );
+    drop(card_view);
+    assert_eq!(repo1.state.branches.get("main"), Some(&local_commit));
+    assert_eq!(repo1.state.branches.get("feature"), None);
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_ok());
+}
+
+#[test]
+fn local_compaction_removes_unreachable_objects_and_keeps_staged_blobs() {
+    let root = TempDir::new("local-compact");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+
+    write(&root.path, "a.txt", "a\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    let first = repo.commit("first", "alice").unwrap();
+    repo.create_branch("temp", None).unwrap();
+    repo.switch_branch("temp").unwrap();
+    write(&root.path, "temp.txt", "temp\n");
+    repo.add_paths(&["temp.txt".to_string()]).unwrap();
+    let temp_commit = repo.commit("temp", "alice").unwrap();
+    repo.switch_branch("main").unwrap();
+    repo.delete_branch("temp").unwrap();
+
+    // A staged-but-uncommitted blob is referenced only by the index and must
+    // survive compaction.
+    write(&root.path, "staged.txt", "staged\n");
+    repo.add_paths(&["staged.txt".to_string()]).unwrap();
+    let staged_blob = repo
+        .status()
+        .unwrap()
+        .staged
+        .iter()
+        .find(|change| change.path == "staged.txt")
+        .map(|_| repo.state.index.get("staged.txt").unwrap().blob.clone())
+        .unwrap();
+
+    let before = repo.list_object_ids().unwrap();
+    assert!(before.contains(&temp_commit));
+    assert!(repo.has_object(&staged_blob));
+    let report = repo.compact_local().unwrap();
+    assert_eq!(report.objects_before, before.len());
+    assert_eq!(
+        report.objects_kept + report.objects_removed,
+        report.objects_before
+    );
+    assert!(report.objects_removed >= 1);
+    assert!(!repo.has_object(&temp_commit));
+    assert!(repo.has_object(&first));
+    assert!(repo.has_object(&staged_blob));
+    assert!(repo
+        .status()
+        .unwrap()
+        .staged
+        .iter()
+        .any(|change| change.path == "staged.txt"));
+    assert!(repo.check_local().is_ok());
+
+    // Reopening verifies persisted state and the retained objects.
+    let reopened = open_local(&root, &secret);
+    assert_eq!(reopened.state.branches.get("main"), Some(&first));
+    assert_eq!(read(&root.path, "a.txt"), "a\n");
+    assert_eq!(read(&root.path, "staged.txt"), "staged\n");
+}
+
+#[test]
+fn compaction_can_keep_previous_generation_for_recovery() {
+    let card = TempDir::new("compact-keep-previous");
+    let pc = TempDir::new("compact-keep-previous-pc");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+    let mut repo = clone_repository(&card.path, &pc.path, PASSPHRASE, &code(&secret), now_unix())
+        .unwrap()
+        .repository;
+
+    write(&pc.path, "a.txt", "a\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    repo.commit("a", "alice").unwrap();
+    push_repository(
+        &mut repo,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+
+    repo.create_branch("temp", None).unwrap();
+    repo.switch_branch("temp").unwrap();
+    write(&pc.path, "temp.txt", "temp\n");
+    repo.add_paths(&["temp.txt".to_string()]).unwrap();
+    let temp_commit = repo.commit("temp", "alice").unwrap();
+    repo.switch_branch("main").unwrap();
+    push_repository(
+        &mut repo,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    repo.delete_branch("temp").unwrap();
+    push_repository(
+        &mut repo,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+
+    let before = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(before.metadata.generation, 4);
+    assert!(before.metadata.objects.contains_key(&temp_commit));
+    drop(before);
+
+    let report =
+        compact_card_with_options(&card.path, PASSPHRASE, &code(&secret), now_unix(), true)
+            .unwrap();
+    assert_eq!(report.generation, 5);
+    assert_eq!(report.previous_generation_kept, Some(4));
+    assert!(report.objects_removed >= 1);
+    assert!(card_repo
+        .join("METADATA_LOG")
+        .join("00000004.FRAGE")
+        .is_file());
+    assert!(card_repo
+        .join("METADATA_MIRROR")
+        .join("00000004.FRAGE")
+        .is_file());
+    assert!(card_repo
+        .join("METADATA_LOG")
+        .join("00000005.FRAGE")
+        .is_file());
+
+    // Simulate loss of the new metadata generation: recovery can still choose
+    // generation 4 because its metadata and segments were kept.
+    fs::remove_file(card_repo.join("METADATA_LOG").join("00000005.FRAGE")).unwrap();
+    fs::remove_file(card_repo.join("METADATA_MIRROR").join("00000005.FRAGE")).unwrap();
+    let recovered = recover_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(recovered.generation, 4);
+    let card_view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(card_view.metadata.generation, 4);
+    assert!(card_view.metadata.objects.contains_key(&temp_commit));
+    drop(card_view);
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_ok());
 }

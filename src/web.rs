@@ -6,19 +6,22 @@
 //! session store; nothing session-related is ever written to the SD card.
 //!
 //! The interface is read-only by default. With `--allow-write`, pull request
-//! comments, reviews, merge and close actions are available through
-//! CSRF-protected HTML forms. File editing and commits stay in the CLI.
+//! comments, reviews, merge and close actions, working-tree file edits and
+//! deletions, staging, commits, and card push are available through
+//! CSRF-protected HTML forms. Repository paths are normalized and `.frage`
+//! metadata is never editable from the browser.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
 use crate::pull_request::default_author;
+use crate::remote::{push_repository_with_local_key, SyncOptions};
 use crate::repository::{render_diff, IndexEntry, PullRequestState, Repository};
 use crate::session::{self, SessionRecord};
 use crate::util::{now_unix, random_hex};
@@ -313,8 +316,68 @@ impl WebApp {
                     }
                 }
             }
+            ["file", "save"] => {
+                let path = form.get("path").map(String::as_str).unwrap_or("");
+                let content = form.get("content").map(String::as_str).unwrap_or("");
+                match self.repo.write_working_file(path, content.as_bytes()) {
+                    Ok(_) => Response::redirect("/"),
+                    Err(err) => error_response(400, &format!("{err:#}")),
+                }
+            }
+            ["file", "delete"] => {
+                let path = form.get("path").map(String::as_str).unwrap_or("");
+                match self.repo.delete_working_file(path) {
+                    Ok(_) => Response::redirect("/"),
+                    Err(err) => error_response(400, &format!("{err:#}")),
+                }
+            }
+            ["commit"] => {
+                let message = form.get("message").map(String::as_str).unwrap_or("");
+                let author = form
+                    .get("author")
+                    .map(|value| value.trim())
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(default_author);
+                match self.repo.commit(message, &author) {
+                    Ok(_) => Response::redirect("/"),
+                    Err(err) => error_response(400, &format!("{err:#}")),
+                }
+            }
+            ["push"] => match self.push_remote() {
+                Ok(_) => Response::redirect("/"),
+                Err(err) => error_response(409, &format!("{err:#}")),
+            },
             _ => error_response(404, "Page not found."),
         }
+    }
+
+    fn push_remote(&mut self) -> Result<String> {
+        let name = if self.repo.state.remotes.contains_key("sd") {
+            "sd".to_string()
+        } else if self.repo.state.remotes.len() == 1 {
+            self.repo.state.remotes.keys().next().unwrap().clone()
+        } else if self.repo.state.remotes.is_empty() {
+            bail!("no remote configured; use `frage remote add sd <card-path>`");
+        } else {
+            bail!("multiple remotes configured; use the CLI push command to choose one");
+        };
+        let path = self
+            .repo
+            .state
+            .remotes
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("remote does not exist: {name}"))?;
+        let report = push_repository_with_local_key(
+            &mut self.repo,
+            Path::new(&path),
+            SyncOptions::default(),
+        )?;
+        Ok(format!(
+            "Pushed to {name} (generation {}).",
+            report.generation
+        ))
     }
 
     // ------------------------------------------------------------------
@@ -355,6 +418,81 @@ impl WebApp {
             repo.state.pull_requests.len()
         ));
         body.push_str("</dl>");
+
+        body.push_str("<h2>Working tree</h2>");
+        match self.repo.status() {
+            Ok(status) => {
+                if status.staged.is_empty()
+                    && status.unstaged.is_empty()
+                    && status.untracked.is_empty()
+                {
+                    body.push_str("<p class=\"muted\">Working tree clean.</p>");
+                } else {
+                    if !status.staged.is_empty() {
+                        body.push_str("<h3>Staged</h3><ul>");
+                        for change in &status.staged {
+                            body.push_str(&format!(
+                                "<li><code>{}</code> <span class=\"muted\">{}</span></li>",
+                                escape(&change.path),
+                                escape(change.status)
+                            ));
+                        }
+                        body.push_str("</ul>");
+                    }
+                    if !status.unstaged.is_empty() {
+                        body.push_str("<h3>Unstaged</h3><ul>");
+                        for change in &status.unstaged {
+                            body.push_str(&format!(
+                                "<li><code>{}</code> <span class=\"muted\">{}</span></li>",
+                                escape(&change.path),
+                                escape(change.status)
+                            ));
+                        }
+                        body.push_str("</ul>");
+                    }
+                    if !status.untracked.is_empty() {
+                        body.push_str("<h3>Untracked</h3><ul>");
+                        for path in &status.untracked {
+                            body.push_str(&format!("<li><code>{}</code></li>", escape(path)));
+                        }
+                        body.push_str("</ul>");
+                    }
+                }
+            }
+            Err(err) => body.push_str(&format!(
+                "<p class=\"error\">Could not read status: {}</p>",
+                escape(&format!("{err:#}"))
+            )),
+        }
+        if self.allow_write {
+            let csrf = escape(&self.csrf);
+            let author = escape(&default_author());
+            body.push_str(&format!(
+                "<h2>Create or overwrite file</h2><form method=\"post\" action=\"/file/save\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label>Path <input type=\"text\" name=\"path\" required placeholder=\"dir/file.txt\"></label><br><textarea name=\"content\" rows=\"6\"></textarea><br><button type=\"submit\">Stage file</button></form>"
+            ));
+            body.push_str(&format!(
+                "<h2>Commit staged changes</h2><form method=\"post\" action=\"/commit\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label>Message <input type=\"text\" name=\"message\" required></label><br><label>Author <input type=\"text\" name=\"author\" value=\"{author}\"></label><br><button type=\"submit\">Commit</button></form>"
+            ));
+            let remotes = if self.repo.state.remotes.is_empty() {
+                String::from("<p class=\"muted\">No remotes configured; add one with <code>frage remote add sd &lt;card-path&gt;</code>.</p>")
+            } else {
+                format!(
+                    "<p class=\"muted\">Configured remote(s): {}</p>",
+                    self.repo
+                        .state
+                        .remotes
+                        .keys()
+                        .map(|name| format!("<code>{}</code>", escape(name)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            body.push_str(&format!(
+                "<h2>Push to card remote</h2>{remotes}<form method=\"post\" action=\"/push\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button type=\"submit\">Push</button></form>"
+            ));
+        } else {
+            body.push_str("<p class=\"muted\">Read-only mode. Restart <code>frage serve</code> with <code>--allow-write</code> to edit files, commit, push, and manage pull requests from the browser.</p>");
+        }
 
         body.push_str("<h2>Branches</h2>");
         if repo.state.branches.is_empty() {
@@ -696,6 +834,29 @@ impl WebApp {
                     MAX_BLOB_DISPLAY
                 ));
             }
+            if self.allow_write {
+                let csrf = escape(&self.csrf);
+                let editable = if bytes.len() <= MAX_BLOB_DISPLAY {
+                    std::str::from_utf8(&bytes)
+                        .ok()
+                        .filter(|text| !text.contains('\0'))
+                } else {
+                    None
+                };
+                if let Some(text) = editable {
+                    body.push_str(&format!(
+                        "<h2>Edit file</h2><form method=\"post\" action=\"/file/save\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"path\" value=\"{}\"><textarea name=\"content\" rows=\"12\">{}</textarea><br><button type=\"submit\">Stage edit</button></form>",
+                        escape(path),
+                        escape(text)
+                    ));
+                } else {
+                    body.push_str("<p class=\"muted\">Binary or large files cannot be edited through the browser; use the CLI.</p>");
+                }
+                body.push_str(&format!(
+                    "<h2>Delete file</h2><form method=\"post\" action=\"/file/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"path\" value=\"{}\"><button type=\"submit\">Stage deletion</button></form>",
+                    escape(path)
+                ));
+            }
             return Response::html(200, page(&format!("File {}", path), &body));
         }
 
@@ -706,12 +867,24 @@ impl WebApp {
                 } else {
                     format!("Directory {}", path)
                 };
-                let body = format!(
+                let mut body = format!(
                     "<h1>Directory <code>{}</code></h1><p class=\"crumbs\">{}</p>{}",
                     if path.is_empty() { "/" } else { path },
                     breadcrumbs(&commit_id, path),
                     listing
                 );
+                if self.allow_write {
+                    let csrf = escape(&self.csrf);
+                    let prefix = if path.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{path}/")
+                    };
+                    body.push_str(&format!(
+                        "<h2>Create file here</h2><form method=\"post\" action=\"/file/save\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label>Path <input type=\"text\" name=\"path\" required value=\"{}\"></label><br><textarea name=\"content\" rows=\"8\"></textarea><br><button type=\"submit\">Stage file</button></form>",
+                        escape(&prefix)
+                    ));
+                }
                 Response::html(200, page(&title, &body))
             }
             None => error_response(404, "Path not found in commit."),
@@ -1085,9 +1258,9 @@ pub fn serve_repository(
     println!(
         "Mode: {}",
         if allow_write {
-            "read-only pages plus pull request actions via --allow-write"
+            "read/write via --allow-write (pull requests, file editing, commits and card push)"
         } else {
-            "read-only (use --allow-write to enable pull request actions)"
+            "read-only (use --allow-write to enable write actions)"
         }
     );
     println!(

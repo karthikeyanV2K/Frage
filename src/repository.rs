@@ -722,6 +722,56 @@ impl Repository {
         Ok(IndexEntry { blob, mode })
     }
 
+    fn validate_editable_path(&self, raw: &str) -> Result<String> {
+        let path = normalize_repo_path(raw)?;
+        if path == LOCAL_DIR_NAME || path.starts_with(&format!("{LOCAL_DIR_NAME}/")) {
+            bail!("cannot edit repository metadata paths under {LOCAL_DIR_NAME}/");
+        }
+        Ok(path)
+    }
+
+    /// Write a working-tree file and stage it. Used by the local web editor.
+    pub fn write_working_file(&mut self, raw_path: &str, bytes: &[u8]) -> Result<String> {
+        let path = self.validate_editable_path(raw_path)?;
+        let full = self.root.join(&path);
+        if full.is_dir() {
+            bail!("path is a directory: {path}");
+        }
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating parent of {path}"))?;
+        }
+        let mode = if full.is_file() {
+            file_mode(&fs::metadata(&full)?)
+        } else {
+            "100644".to_string()
+        };
+        write_worktree_file(&full, bytes, &mode)?;
+        self.add_paths(std::slice::from_ref(&path))?;
+        Ok(path)
+    }
+
+    /// Delete a working-tree file and stage the deletion if it was tracked.
+    pub fn delete_working_file(&mut self, raw_path: &str) -> Result<String> {
+        let path = self.validate_editable_path(raw_path)?;
+        let full = self.root.join(&path);
+        if full.is_dir() {
+            bail!("path is a directory: {path}");
+        }
+        let tracked = self.state.index.contains_key(&path)
+            || self.current_tree_entries()?.contains_key(&path);
+        if !full.is_file() && !tracked {
+            bail!("path does not exist: {path}");
+        }
+        if full.is_file() {
+            fs::remove_file(&full).with_context(|| format!("removing {path}"))?;
+            prune_empty_dirs(self.root.as_path(), full.parent());
+        }
+        if tracked {
+            self.add_paths(std::slice::from_ref(&path))?;
+        }
+        Ok(path)
+    }
+
     pub fn status(&self) -> Result<StatusReport> {
         let files = collect_worktree_files(&self.root)?;
         let head_entries = match self.head_commit() {
@@ -1435,6 +1485,95 @@ impl Repository {
             pull_requests: self.state.pull_requests.len(),
         })
     }
+
+    fn collect_tree_objects(&self, tree_id: &str, live: &mut BTreeSet<String>) -> Result<()> {
+        if !live.insert(tree_id.to_string()) {
+            return Ok(());
+        }
+        let tree: Tree = self.read_json_object(ObjectKind::Tree, tree_id)?;
+        for entry in tree.entries {
+            match entry.kind.as_str() {
+                "blob" => {
+                    live.insert(entry.id);
+                }
+                "tree" => self.collect_tree_objects(&entry.id, live)?,
+                other => bail!("tree {tree_id} has unknown entry kind '{other}'"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every local object reachable from branches, tags, merged pull requests
+    /// and the current index (so staged blobs are never compacted away).
+    pub fn live_object_ids(&self) -> Result<BTreeSet<String>> {
+        let mut live = BTreeSet::new();
+        let mut commits: VecDeque<String> = VecDeque::new();
+        commits.extend(self.state.branches.values().cloned());
+        commits.extend(self.state.tags.values().cloned());
+        commits.extend(
+            self.state
+                .pull_requests
+                .iter()
+                .filter_map(|pr| pr.merge_commit.clone()),
+        );
+        while let Some(id) = commits.pop_front() {
+            if !live.insert(id.clone()) {
+                continue;
+            }
+            let commit = self.read_commit(&id)?;
+            self.collect_tree_objects(&commit.tree, &mut live)?;
+            commits.extend(commit.parents);
+        }
+        for entry in self.state.index.values() {
+            live.insert(entry.blob.clone());
+        }
+        Ok(live)
+    }
+
+    /// Delete local encrypted objects unreachable from current refs/index.
+    /// Every live object is verified before anything is removed.
+    pub fn compact_local(&mut self) -> Result<LocalCompactReport> {
+        let live = self.live_object_ids()?;
+        for id in &live {
+            self.read_object(id)
+                .with_context(|| format!("verifying live local object {id} before compaction"))?;
+        }
+        let before = self.list_object_ids()?;
+        let objects_before = before.len();
+        let mut removed = 0usize;
+        for id in &before {
+            if live.contains(id) {
+                continue;
+            }
+            let path = self.object_path(id);
+            remove_file_counted(&path, &mut removed)?;
+            prune_empty_dirs(&self.meta_dir.join(OBJECTS_DIR_NAME), path.parent());
+        }
+        let kept = before.len().saturating_sub(removed);
+        Ok(LocalCompactReport {
+            objects_before,
+            objects_kept: kept,
+            objects_removed: removed,
+        })
+    }
+}
+
+fn remove_file_counted(path: &Path, counter: &mut usize) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            *counter += 1;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalCompactReport {
+    pub objects_before: usize,
+    pub objects_kept: usize,
+    pub objects_removed: usize,
 }
 
 fn merge_entry_maps(

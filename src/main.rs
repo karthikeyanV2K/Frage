@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 use frage::crypto::KdfConfig;
 use frage::pull_request::default_author;
 use frage::remote::{
-    check_card, clone_repository, compact_card, pull_repository_with_options,
+    check_card, clone_repository, compact_card_with_options, pull_repository_with_options,
     push_repository_with_options, recover_card, CardCheckReport, SyncOptions,
 };
 use frage::repository::{
@@ -63,9 +63,16 @@ enum Command {
     Recover {
         path: PathBuf,
     },
-    /// Compact a card repository: rewrite live objects and remove old data.
+    /// Compact a card repository (or local object store with `--local`):
+    /// rewrite/verify live objects and remove unreachable data.
     Compact {
-        path: PathBuf,
+        path: Option<PathBuf>,
+        #[arg(long)]
+        local: bool,
+        /// When compacting a card, keep the previous metadata generation and
+        /// the segments it references so `recover` can still fall back to it.
+        #[arg(long)]
+        keep_previous: bool,
     },
     /// Show local working tree status.
     Status,
@@ -133,18 +140,24 @@ enum Command {
         remote: Option<String>,
         #[arg(long)]
         accept_rollback: bool,
+        #[arg(long)]
+        force: bool,
     },
     /// Pull new commits, objects and pull requests from a card remote.
     Pull {
         remote: Option<String>,
         #[arg(long)]
         accept_rollback: bool,
+        #[arg(long)]
+        force: bool,
     },
     /// Pull, then fast-forward push.
     Sync {
         remote: Option<String>,
         #[arg(long)]
         accept_rollback: bool,
+        #[arg(long)]
+        force: bool,
     },
     /// Manage pull requests and reviews.
     PullRequest {
@@ -253,7 +266,11 @@ fn run() -> Result<()> {
         Command::Unlock { path } => cmd_unlock(path),
         Command::Check { path } => cmd_check(path),
         Command::Recover { path } => cmd_recover(path),
-        Command::Compact { path } => cmd_compact(path),
+        Command::Compact {
+            path,
+            local,
+            keep_previous,
+        } => cmd_compact(repository.as_deref(), path, local, keep_previous),
         Command::Status => cmd_status(repository.as_deref()),
         Command::Add { paths } => cmd_add(repository.as_deref(), paths),
         Command::Commit { message } => cmd_commit(repository.as_deref(), &message),
@@ -278,15 +295,33 @@ fn run() -> Result<()> {
         Command::Push {
             remote,
             accept_rollback,
-        } => cmd_push(repository.as_deref(), remote.as_deref(), accept_rollback),
+            force,
+        } => cmd_push(
+            repository.as_deref(),
+            remote.as_deref(),
+            accept_rollback,
+            force,
+        ),
         Command::Pull {
             remote,
             accept_rollback,
-        } => cmd_pull(repository.as_deref(), remote.as_deref(), accept_rollback),
+            force,
+        } => cmd_pull(
+            repository.as_deref(),
+            remote.as_deref(),
+            accept_rollback,
+            force,
+        ),
         Command::Sync {
             remote,
             accept_rollback,
-        } => cmd_sync(repository.as_deref(), remote.as_deref(), accept_rollback),
+            force,
+        } => cmd_sync(
+            repository.as_deref(),
+            remote.as_deref(),
+            accept_rollback,
+            force,
+        ),
         Command::PullRequest { action } => cmd_pull_request(repository.as_deref(), action),
         Command::Serve { port, allow_write } => cmd_serve(repository.as_deref(), port, allow_write),
     }
@@ -565,10 +600,33 @@ fn cmd_recover(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_compact(path: PathBuf) -> Result<()> {
+fn cmd_compact(
+    repository: Option<&Path>,
+    path: Option<PathBuf>,
+    local: bool,
+    keep_previous: bool,
+) -> Result<()> {
+    if local {
+        let root = match path {
+            Some(path) => path,
+            None => local_root(repository)?,
+        };
+        let mut repo = open_local(Some(&root))?;
+        let report = repo.compact_local()?;
+        println!("Compacted local object store.");
+        println!("  Objects before:  {}", report.objects_before);
+        println!("  Objects kept:    {}", report.objects_kept);
+        println!("  Objects removed: {}", report.objects_removed);
+        return Ok(());
+    }
+    let path = path
+        .or_else(|| repository.map(Path::to_path_buf))
+        .ok_or_else(|| {
+            anyhow!("compact needs a card path (or --local for the local object store)")
+        })?;
     let passphrase = read_passphrase("Repository passphrase: ")?;
     let code = read_totp_code("Current 6-digit TOTP code: ")?;
-    let report = compact_card(&path, &passphrase, &code, now_unix())?;
+    let report = compact_card_with_options(&path, &passphrase, &code, now_unix(), keep_previous)?;
     println!(
         "Compacted card repository to generation {}.",
         report.generation
@@ -587,6 +645,9 @@ fn cmd_compact(path: PathBuf) -> Result<()> {
         "  Stale partials removed: {}",
         report.stale_partials_removed
     );
+    if keep_previous {
+        println!("  Previous generation kept for recovery fallback.");
+    }
     Ok(())
 }
 
@@ -873,12 +934,20 @@ fn cmd_remote(repository: Option<&Path>, action: RemoteAction) -> Result<()> {
     Ok(())
 }
 
-fn cmd_push(repository: Option<&Path>, remote: Option<&str>, accept_rollback: bool) -> Result<()> {
+fn cmd_push(
+    repository: Option<&Path>,
+    remote: Option<&str>,
+    accept_rollback: bool,
+    force: bool,
+) -> Result<()> {
     let mut repo = open_local(repository)?;
     let (name, path) = resolve_remote(&repo, remote)?;
     let passphrase = read_passphrase("Repository passphrase: ")?;
     let code = read_totp_code("Current 6-digit TOTP code: ")?;
-    let options = SyncOptions { accept_rollback };
+    let options = SyncOptions {
+        accept_rollback,
+        force,
+    };
     let report = push_repository_with_options(
         &mut repo,
         Path::new(&path),
@@ -898,12 +967,20 @@ fn cmd_push(repository: Option<&Path>, remote: Option<&str>, accept_rollback: bo
     Ok(())
 }
 
-fn cmd_pull(repository: Option<&Path>, remote: Option<&str>, accept_rollback: bool) -> Result<()> {
+fn cmd_pull(
+    repository: Option<&Path>,
+    remote: Option<&str>,
+    accept_rollback: bool,
+    force: bool,
+) -> Result<()> {
     let mut repo = open_local(repository)?;
     let (name, path) = resolve_remote(&repo, remote)?;
     let passphrase = read_passphrase("Repository passphrase: ")?;
     let code = read_totp_code("Current 6-digit TOTP code: ")?;
-    let options = SyncOptions { accept_rollback };
+    let options = SyncOptions {
+        accept_rollback,
+        force,
+    };
     let report = pull_repository_with_options(
         &mut repo,
         Path::new(&path),
@@ -922,13 +999,21 @@ fn cmd_pull(repository: Option<&Path>, remote: Option<&str>, accept_rollback: bo
     Ok(())
 }
 
-fn cmd_sync(repository: Option<&Path>, remote: Option<&str>, accept_rollback: bool) -> Result<()> {
+fn cmd_sync(
+    repository: Option<&Path>,
+    remote: Option<&str>,
+    accept_rollback: bool,
+    force: bool,
+) -> Result<()> {
     let mut repo = open_local(repository)?;
     let (name, path) = resolve_remote(&repo, remote)?;
     let passphrase = read_passphrase("Repository passphrase: ")?;
     let code = read_totp_code("Current 6-digit TOTP code: ")?;
     let now = now_unix();
-    let options = SyncOptions { accept_rollback };
+    let options = SyncOptions {
+        accept_rollback,
+        force,
+    };
     let pull_report = pull_repository_with_options(
         &mut repo,
         Path::new(&path),

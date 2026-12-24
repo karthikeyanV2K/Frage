@@ -279,6 +279,65 @@ impl CardRemote {
         })
     }
 
+    /// Open a card using an already-unlocked repository data key. This is
+    /// used by the local web server so pushing does not require keeping the
+    /// passphrase or TOTP secret in the web process.
+    pub fn open_with_data_key(
+        card_path: &Path,
+        data_key: &[u8; KEY_LEN],
+        expected_repo_id: &str,
+    ) -> Result<Self> {
+        let store = CardStore::open(card_path)?;
+        let repo_id = store.envelope.repo_id.clone();
+        if repo_id != expected_repo_id {
+            bail!("card belongs to a different repository");
+        }
+        let (superblock, superblock_slot) =
+            superblock::load_best(&store.repo_dir, data_key, &repo_id)?;
+        let key = metadata_key(data_key);
+        let metadata = if superblock.metadata_length == 0 {
+            CardMetadata::empty(&repo_id, superblock.generation)
+        } else {
+            let primary = read_metadata_copy(
+                &store.repo_dir,
+                &superblock.metadata_log,
+                &key,
+                &repo_id,
+                superblock.generation,
+            );
+            let mirror = read_metadata_copy(
+                &store.repo_dir,
+                &superblock.metadata_mirror,
+                &key,
+                &repo_id,
+                superblock.generation,
+            );
+            match (primary, mirror) {
+                (Ok(a), Ok(b)) => {
+                    if a != b {
+                        bail!("metadata log and mirror are both valid but differ");
+                    }
+                    a
+                }
+                (Ok(a), Err(_)) => a,
+                (Err(_), Ok(b)) => b,
+                (Err(e1), Err(e2)) => {
+                    return Err(anyhow!(
+                        "both metadata copies failed verification: log: {e1:#}; mirror: {e2:#}"
+                    ))
+                }
+            }
+        };
+        Ok(Self {
+            repo_dir: store.repo_dir,
+            envelope: store.envelope,
+            data_key: Zeroizing::new(*data_key),
+            superblock,
+            superblock_slot,
+            metadata,
+        })
+    }
+
     /// Read and verify one object from its segment location.
     pub fn read_object(&self, id: &str) -> Result<(ObjectKind, String, Vec<u8>)> {
         let loc = self
@@ -746,6 +805,12 @@ pub struct SyncOptions {
     /// this PC has already seen for that card. Needed after an intentional
     /// rollback such as `frage recover` restoring an older valid generation.
     pub accept_rollback: bool,
+    /// Force reconciliation of divergent branches. Push overwrites card
+    /// branches (and conflicting pending branch deletions) with the local
+    /// branch state; pull overwrites local ahead or diverged branches with
+    /// the card state. Tags stay immutable and checked-out branches are never
+    /// deleted.
+    pub force: bool,
 }
 
 fn card_generation_key(repo_dir: &Path) -> String {
@@ -936,14 +1001,19 @@ pub fn pull_repository_with_options(
             Some(local_commit) if local_commit == card_commit => {}
             Some(local_commit) => {
                 // Both commit objects now exist locally (fetched above).
-                if repo.is_ancestor(local_commit, card_commit)? {
+                if options.force {
+                    // Force pull resets local ahead or diverged branches to
+                    // the card's commit.
+                    new_branches.insert(name.clone(), card_commit.clone());
+                    branches_updated += 1;
+                } else if repo.is_ancestor(local_commit, card_commit)? {
                     new_branches.insert(name.clone(), card_commit.clone());
                     branches_updated += 1;
                 } else if repo.is_ancestor(card_commit, local_commit)? {
                     // Local is ahead; keep local commits.
                 } else {
                     bail!(
-                        "branch '{name}' has diverged from the card; merge locally before pulling"
+                        "branch '{name}' has diverged from the card; merge locally before pulling, or use --force to overwrite the local branch"
                     );
                 }
             }
@@ -962,9 +1032,21 @@ pub fn pull_repository_with_options(
                 new_branches.remove(name);
                 branches_deleted += 1;
             }
-            Some(_) => bail!(
-                "branch '{name}' was deleted on the card, but the local branch points at a different commit; push to recreate it or delete it locally before pulling"
-            ),
+            Some(_) => {
+                if options.force {
+                    if repo.state.head == *name {
+                        bail!(
+                            "current branch '{name}' was deleted on the card; switch to another branch before pulling"
+                        );
+                    }
+                    new_branches.remove(name);
+                    branches_deleted += 1;
+                } else {
+                    bail!(
+                        "branch '{name}' was deleted on the card, but the local branch points at a different commit; push to recreate it, delete it locally, or pull with --force"
+                    );
+                }
+            }
         }
     }
     let mut new_deleted_branches = repo.state.deleted_branches.clone();
@@ -1110,7 +1192,26 @@ pub fn push_repository_with_options(
     unix_seconds: u64,
     options: SyncOptions,
 ) -> Result<PushReport> {
-    let mut card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
+    let card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
+    push_repository_with_card(repo, card, options)
+}
+
+/// Push using the local repository's unlocked data key instead of a
+/// passphrase/TOTP. Used by the local web server with `--allow-write`.
+pub fn push_repository_with_local_key(
+    repo: &mut Repository,
+    card_path: &Path,
+    options: SyncOptions,
+) -> Result<PushReport> {
+    let card = CardRemote::open_with_data_key(card_path, &repo.data_key, &repo.state.repo_id)?;
+    push_repository_with_card(repo, card, options)
+}
+
+fn push_repository_with_card(
+    repo: &mut Repository,
+    mut card: CardRemote,
+    options: SyncOptions,
+) -> Result<PushReport> {
     if card.metadata.repo_id != repo.state.repo_id {
         bail!("card belongs to a different repository");
     }
@@ -1133,17 +1234,19 @@ pub fn push_repository_with_options(
             }
             Some(card_commit) if &card_commit == local_commit => {}
             Some(card_commit) => {
-                if repo.read_commit(&card_commit).is_err() {
+                if options.force {
+                    new_branches.insert(name.clone(), local_commit.clone());
+                    branches_updated += 1;
+                } else if repo.read_commit(&card_commit).is_err() {
                     bail!(
-                        "branch '{name}' cannot be pushed: card has commits not present locally; pull first"
+                        "branch '{name}' cannot be pushed: card has commits not present locally; pull first, or use --force to overwrite the card branch"
                     );
-                }
-                if repo.is_ancestor(&card_commit, local_commit)? {
+                } else if repo.is_ancestor(&card_commit, local_commit)? {
                     new_branches.insert(name.clone(), local_commit.clone());
                     branches_updated += 1;
                 } else {
                     bail!(
-                        "branch '{name}' cannot be pushed: card branch is ahead or diverged; pull if behind, or reconcile diverged history in a fresh clone"
+                        "branch '{name}' cannot be pushed: card branch is ahead or diverged; pull if behind, reconcile diverged history, or use --force to overwrite the card branch"
                     );
                 }
             }
@@ -1166,11 +1269,24 @@ pub fn push_repository_with_options(
                 branches_deleted += 1;
             }
             Some(card_commit) => {
-                bail!(
-                    "branch '{name}' was deleted locally at {}, but the card branch points at {}; pull first or restore the branch",
-                    &tombstone.commit[..12.min(tombstone.commit.len())],
-                    &card_commit[..12.min(card_commit.len())]
-                );
+                if options.force {
+                    let commit = card_commit.clone();
+                    new_branches.remove(name);
+                    new_deleted_branches.insert(
+                        name.clone(),
+                        RefTombstone {
+                            commit,
+                            deleted_at: now_unix(),
+                        },
+                    );
+                    branches_deleted += 1;
+                } else {
+                    bail!(
+                        "branch '{name}' was deleted locally at {}, but the card branch points at {}; pull first, restore the branch, or push with --force",
+                        &tombstone.commit[..12.min(tombstone.commit.len())],
+                        &card_commit[..12.min(card_commit.len())]
+                    );
+                }
             }
             None => {
                 // The card has no such branch. If the card already recorded a
@@ -1387,6 +1503,7 @@ pub struct CompactReport {
     pub segments_removed: usize,
     pub metadata_files_removed: usize,
     pub stale_partials_removed: usize,
+    pub previous_generation_kept: Option<u64>,
 }
 
 fn remove_file_counted(path: &Path, counter: &mut usize) -> Result<()> {
@@ -1402,8 +1519,8 @@ fn remove_file_counted(path: &Path, counter: &mut usize) -> Result<()> {
 
 fn cleanup_compacted_card(
     repo_dir: &Path,
-    generation: u64,
-    live_segments: &BTreeSet<u64>,
+    kept_metadata_generations: &BTreeSet<u64>,
+    kept_segments: &BTreeSet<u64>,
 ) -> Result<(usize, usize, usize)> {
     let mut metadata_removed = 0usize;
     for dir in [METADATA_LOG_DIR, METADATA_MIRROR_DIR] {
@@ -1420,7 +1537,7 @@ fn cleanup_compacted_card(
             let Ok(meta_generation) = stem.parse::<u64>() else {
                 continue;
             };
-            if meta_generation == generation {
+            if kept_metadata_generations.contains(&meta_generation) {
                 continue;
             }
             remove_file_counted(&entry.path(), &mut metadata_removed)?;
@@ -1444,7 +1561,7 @@ fn cleanup_compacted_card(
             let Ok(id) = stem.parse::<u64>() else {
                 continue;
             };
-            if live_segments.contains(&id) {
+            if kept_segments.contains(&id) {
                 continue;
             }
             remove_file_counted(&entry.path(), &mut segments_removed)?;
@@ -1464,9 +1581,30 @@ pub fn compact_card(
     totp_code: &str,
     unix_seconds: u64,
 ) -> Result<CompactReport> {
+    compact_card_with_options(card_path, passphrase, totp_code, unix_seconds, false)
+}
+
+/// Like [`compact_card`], optionally keeping the immediately previous metadata
+/// generation and the segments it references so `recover` can still roll back
+/// one generation. Keeping the previous generation postpones reclaiming space
+/// used by unreachable objects from that generation.
+pub fn compact_card_with_options(
+    card_path: &Path,
+    passphrase: &str,
+    totp_code: &str,
+    unix_seconds: u64,
+    keep_previous: bool,
+) -> Result<CompactReport> {
     check_card(card_path, passphrase, totp_code, unix_seconds)
         .context("card failed strict verification before compaction")?;
     let mut card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
+    let previous_generation = card.metadata.generation;
+    let previous_segments: BTreeSet<u64> = card
+        .metadata
+        .objects
+        .values()
+        .map(|loc| loc.segment)
+        .collect();
     let objects_before = card.metadata.objects.len();
     let segments_before = count_segment_files(&card.repo_dir)?;
 
@@ -1560,8 +1698,18 @@ pub fn compact_card(
     };
     let generation = card.commit_metadata(new_metadata)?;
 
+    let mut kept_metadata_generations = BTreeSet::from([generation]);
+    let mut kept_segments = live_segments.clone();
+    let previous_generation_kept = if keep_previous && previous_generation != generation {
+        kept_metadata_generations.insert(previous_generation);
+        kept_segments.extend(previous_segments);
+        Some(previous_generation)
+    } else {
+        None
+    };
+
     let (metadata_files_removed, segments_removed, trailing_partials_removed) =
-        cleanup_compacted_card(&card.repo_dir, generation, &live_segments)?;
+        cleanup_compacted_card(&card.repo_dir, &kept_metadata_generations, &kept_segments)?;
 
     Ok(CompactReport {
         generation,
@@ -1573,6 +1721,7 @@ pub fn compact_card(
         segments_removed,
         metadata_files_removed,
         stale_partials_removed: stale_removed + trailing_partials_removed,
+        previous_generation_kept,
     })
 }
 

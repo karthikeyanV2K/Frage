@@ -2,7 +2,7 @@
 
 Frage is a local, encrypted, GitHub-style repository designed around a removable SD card or USB drive as the central remote, while the working repository and working tree stay on the PC/laptop SSD.
 
-> **Status: v0.1 file-mode implementation.** The main local repository workflow (including linear rebase), card sync (with rollback detection, branch/tag deletion propagation and staged segment publication), card compaction, pull requests, corruption checks/recovery and a local web interface are implemented and tested. The on-card format is still early and has not had an independent security audit. Raw-device storage, recovery codes and device enrollment are not implemented yet. See [Limitations](#limitations).
+> **Status: v0.1 file-mode implementation.** The main local repository workflow (including linear rebase), card sync (with rollback detection, branch/tag deletion propagation, staged segment publication and `--force` reconciliation), card and local compaction, pull requests, corruption checks/recovery and a local web interface with file editing, commits and card push are implemented and tested. The on-card format is still early and has not had an independent security audit. Raw-device storage, recovery codes, passphrase change, key rotation and device enrollment are not implemented yet. See [Limitations](#limitations).
 
 ## What works
 
@@ -16,10 +16,11 @@ Frage is a local, encrypted, GitHub-style repository designed around a removable
   - Append-only encrypted content segments, encrypted metadata snapshots written twice (log + mirror), and dual encrypted superblocks.
   - Clone, push, pull and sync with read-back verification before publishing new metadata/superblocks.
   - New content segments are staged as `.FRAGE.part` and removed on a failed push; stale partials from an interrupted push are cleaned up by the next successful validation.
-  - Fast-forward enforcement, divergent-branch rejection, and PR revision-conflict rejection.
+  - Fast-forward enforcement, divergent-branch rejection, and PR revision-conflict rejection by default; `push --force` / `pull --force` reconcile diverged or ahead branches (tags stay immutable and the checked-out branch is never deleted by a forced pull).
   - Card rollback detection: each local repository records the highest card generation seen per card path and refuses an older generation unless `--accept-rollback` is passed.
-  - Branch and tag deletion propagation: local deletions are queued as pending intents, published as card tombstones, and applied by other clones; recreating a ref cancels its pending deletion and clears the card tombstone.
-  - Card compaction (`frage compact <card>`): verifies the whole card strictly, rewrites objects reachable from branches, tags and merged pull requests into fresh segments, publishes a new metadata generation, and removes old metadata generations, unreferenced segments and stale partials.
+  - Branch and tag deletion propagation: local deletions are queued as pending intents, published as card tombstones, and applied by other clones; recreating a ref cancels its pending deletion and clears the card tombstone. `push --force` resolves a branch deletion conflict by removing the card branch and recording a tombstone at the card's actual commit.
+  - Card compaction (`frage compact <card>`): verifies the whole card strictly, rewrites objects reachable from branches, tags and merged pull requests into fresh segments, publishes a new metadata generation, and removes old metadata generations, unreferenced segments and stale partials. Add `--keep-previous` to retain the immediately previous generation and its segments so `recover` can roll back one generation.
+  - Local object-store compaction (`frage compact --local`): verifies live objects and removes local objects unreachable from branches, tags, merged PR merge commits and the index (staged blobs are kept).
 - **Pull requests and reviews**
   - Local PR records with open/merged/closed state, comments, reviews (`approved`, `changes_requested`, `commented`), merge and close.
   - Synced through card metadata using a per-PR revision counter.
@@ -31,7 +32,7 @@ Frage is a local, encrypted, GitHub-style repository designed around a removable
 - **Local web interface**
   - Read-only overview, commits, commit detail with diff, tree/blob browser, branches, tags and pull request pages.
   - Session-cookie authentication using local-PC session tokens; one-time login URL printed by `frage serve`.
-  - Optional `--allow-write` enables PR comment, review, merge and close actions through CSRF-protected forms. File editing and commits remain CLI-only.
+  - Optional `--allow-write` enables PR comment, review, merge and close actions, creating/overwriting and deleting working-tree files, staging, committing, and pushing to the configured card remote, all through CSRF-protected forms. Pushes from the web server use the unlocked local data key, so the server never stores the passphrase or TOTP secret. Repository paths are normalized and `.frage/` metadata is never editable from the browser; binary/large files stay CLI-only.
 
 ## Quick start
 
@@ -84,6 +85,8 @@ Card verification, recovery and compaction:
 frage check E:\
 frage recover E:\
 frage compact E:\
+frage compact E:\ --keep-previous
+frage compact --local
 ```
 
 Web interface:
@@ -92,7 +95,7 @@ Web interface:
 frage --repository C:\work\my-project serve --port 7070
 # Open the printed one-time login URL in a browser.
 
-# Enable pull request actions (comment, review, merge, close) from the browser:
+# Enable pull request actions, file editing, commits and push from the browser:
 frage --repository C:\work\my-project serve --port 7070 --allow-write
 ```
 
@@ -109,7 +112,7 @@ Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_AUTHO
 | `frage unlock <path>` | Unlock a card and create a local PC session |
 | `frage check <path>` | Strict verification of a local repository or card repository |
 | `frage recover <path>` | Repair a card to its newest valid metadata generation |
-| `frage compact <path>` | Rewrite reachable card objects into fresh segments and delete old metadata generations/unreferenced segments |
+| `frage compact [<path>] [--local] [--keep-previous]` | Rewrite reachable card objects into fresh segments and delete old metadata generations/unreferenced segments; `--keep-previous` retains one prior generation for recovery; `--local` compacts the local PC object store |
 | `frage status` | Show branch, HEAD, staged/unstaged/untracked changes |
 | `frage add <paths...>` | Stage files, directories or deletions |
 | `frage commit --message <text>` | Commit the current index |
@@ -123,9 +126,9 @@ Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_AUTHO
 | `frage merge <source> [--target <branch>]` | Fast-forward or file-level three-way merge into target (default: current branch) |
 | `frage rebase <upstream>` | Replay current branch's linear commits onto `<upstream>` (fast-forwards if behind) |
 | `frage remote add <name> <card-path>` / `list` / `remove <name>` | Manage card remotes |
-| `frage push [remote] [--accept-rollback]` | Push objects, branches, tags, deletions and PR records to a card |
-| `frage pull [remote] [--accept-rollback]` | Fetch objects, fast-forward branches, apply branch/tag deletions and merge PR revisions from a card |
-| `frage sync [remote] [--accept-rollback]` | Pull, then push |
+| `frage push [remote] [--accept-rollback] [--force]` | Push objects, branches, tags, deletions and PR records to a card (`--force` overwrites divergent card branches and resolves branch deletion conflicts) |
+| `frage pull [remote] [--accept-rollback] [--force]` | Fetch objects, fast-forward branches, apply branch/tag deletions and merge PR revisions from a card (`--force` resets local ahead/diverged branches to card refs) |
+| `frage sync [remote] [--accept-rollback] [--force]` | Pull, then push |
 | `frage pull-request create/list/show/comment/review/merge/close` | Manage pull requests |
 | `frage serve [--port 7070] [--allow-write]` | Serve the local web interface on `127.0.0.1` |
 
@@ -181,9 +184,10 @@ Card repository (file mode):
 - Push validates branch fast-forwards/divergence, branch/tag deletion conflicts and PR revisions **before** writing new segments. It uploads only objects reachable from local branches, tags and merged PR merge commits, so loose local objects from deleted or abandoned history are not re-uploaded. It then cleans stale `.part` files, streams new objects into staged `.part` segments, verifies each segment by read-back, renames the verified segments to their final names, writes both metadata copies, verifies both, and finally writes both superblocks and verifies the best generation.
 - If a push fails before metadata publication, the staging guard removes the `.part` files and any segments already renamed for that push, and the card snapshot remains unchanged. If metadata publication itself fails after the guard is disarmed, unreferenced final segment files can remain until the next successful `frage compact`.
 - **Rollback detection:** local state stores the highest card generation seen for each canonical card repository path. Clone, pull and push update this baseline. If the card's generation is lower than the baseline, pull/push/sync refuse with a rollback error unless `--accept-rollback` is passed; accepting resets the baseline to the older generation. This baseline is per local repository and path, so a fresh clone (or a deleted local state) cannot detect a rollback that happened before it cloned.
-- **Branch/tag deletions:** deleting a local branch/tag records a pending `RefTombstone { commit, deleted_at }` in local state. On push, the deletion is applied to card metadata only if the card ref still points at that same commit; otherwise push rejects it as a deletion conflict. The card records `deleted_branches`/`deleted_tags` tombstones. On pull, matching local refs are removed (pulling is refused if the deleted branch is currently checked out, or if the local ref points at a different commit) and the card tombstone is recorded for other clones. Recreating a ref locally cancels the pending deletion; pushing the recreated ref clears the corresponding card tombstone.
-- **Compaction:** `frage compact <card>` first requires strict verification to pass (both key-envelope copies, both superblocks, both metadata copies and every referenced object), so a damaged card is left byte-for-byte untouched. It computes the objects reachable from branches, tags and merged PR merge commits; objects left behind by deleted branches/tags are dropped. Reachable objects are streamed into fresh staged `.part` segments, verified, promoted, and published as a new metadata generation; only after publication are old metadata generations, unreferenced segments and stale `.part` files deleted. A crash before publication leaves the old generation intact (staged segments are cleaned by the guard); a crash during cleanup leaves extra old files that the next compaction removes. Compaction raises the card generation, so PCs pull it normally. It keeps only the compacted metadata generation, so later `recover` can fall back only to that generation and later ones, not to pre-compaction history. Local PC object stores are not compacted.
-- Pull fetches missing objects, accepts card branch fast-forwards, keeps local-ahead branches, refuses diverged branches, merges tags, applies branch/tag deletions, and updates PRs by revision.
+- **Branch/tag deletions:** deleting a local branch/tag records a pending `RefTombstone { commit, deleted_at }` in local state. On push, the deletion is applied to card metadata only if the card ref still points at that same commit; otherwise push rejects it as a deletion conflict unless `--force` is used. With `--force`, a branch deletion conflict removes the card branch and records a card tombstone holding the card branch's actual commit. The card records `deleted_branches`/`deleted_tags` tombstones. On pull, matching local refs are removed (a conflicting deletion is refused by default; `--force` deletes the local branch unless it is checked out, in which case pull still fails) and the card tombstone is recorded for other clones. Recreating a ref locally cancels the pending deletion; pushing the recreated ref clears the corresponding card tombstone.
+- **Force sync (`--force`):** `push --force` overwrites diverged or card-ahead local branches on the card and resolves database branch deletion conflicts using the card's actual commit in the tombstone; `pull --force` resets local ahead or diverged branches to card refs. Forced pull still refuses a dirty worktree and never deletes the checked-out branch. Tags remain immutable and never force-move.
+- **Compaction:** `frage compact <card>` first requires strict verification to pass (both key-envelope copies, both superblocks, both metadata copies and every referenced object), so a damaged card is left byte-for-byte untouched. It computes the objects reachable from branches, tags and merged PR merge commits; objects left behind by deleted branches/tags are dropped. Reachable objects are streamed into fresh staged `.part` segments, verified, promoted, and published as a new metadata generation; only after publication are old metadata generations, unreferenced segments and stale `.part` files deleted. A crash before publication leaves the old generation intact (staged segments are cleaned by the guard); a crash during cleanup leaves extra old files that the next compaction removes. Compaction raises the card generation, so PCs pull it normally. By default it keeps only the compacted metadata generation, so later `recover` can fall back only to that generation and later ones, not to pre-compaction history; `--keep-previous` retains the immediately previous metadata generation and all segments it references so `recover` can roll back one generation (at the cost of retaining those segments' space until the next compaction). `frage compact --local` verifies every live local object and deletes local encrypted objects unreachable from branches, tags, merged PR merge commits and the index (so staged-but-uncommitted blobs are preserved).
+- Pull fetches missing objects, accepts card branch fast-forwards, keeps local-ahead branches, refuses diverged branches (unless `--force`, which resets them to the card ref), merges tags, applies branch/tag deletions, and updates PRs by revision.
 - PRs sync through the encrypted metadata snapshot. A PR revision is incremented on every local change. Same-revision differing content is rejected on both push and pull; newer revisions win on pull, and push rejects local PRs older than the card. There is no automatic three-way merge of PR comments/reviews.
 - Merge is file-level three-way: a path changed on only one side takes that side, identical changes merge cleanly, otherwise the merge reports conflicts and leaves branches/worktree unchanged. There is no interactive conflict-marker workflow.
 - **Rebase:** `frage rebase <upstream>` fast-forwards when the current branch is behind `upstream` and is a no-op when it already contains it. Otherwise it replays the current branch's linear commits not reachable from `upstream` in order onto the `upstream` tip using the same file-level three-way merge, preserving each commit's author, message and timestamp and writing new commit IDs. A conflict reports the offending commit and paths and aborts without changing refs, index, worktree or writing new objects; a dirty worktree is refused, and merge commits in the replayed range are rejected (use merge instead). There is no interactive conflict resolution or `--continue`/`--abort`.
@@ -221,7 +225,7 @@ Passphrase ──Argon2id──► key-encryption key ──► unwrap data key
 - Metadata log/mirror copies for a generation are authenticated; opening tolerates one corrupt copy, while `frage check` requires both to verify and match.
 - `frage recover` scans metadata generations newest-first, skips any generation whose copies disagree or whose referenced objects fail verification, selects the newest fully valid generation, repairs both metadata copies, rewrites both superblocks, and repairs a missing/corrupt key-envelope copy from the valid one.
 - Failed push validation leaves the previous card generation untouched (full card-tree snapshot comparisons in tests). A failure while streaming new objects into staged `.FRAGE.part` segments removes all staged/renamed segment files for that push and leaves the card unchanged; stale `.part` files from an earlier interrupted push are removed by the next push after validation succeeds. If metadata publication itself fails after staging is disarmed, unreferenced final segment files may remain until `frage compact` removes them.
-- `frage compact` refuses a card whose strict verification fails and does not modify it (including stale partial files). Successful compaction repacks live objects into verified staged segments before publishing a new generation, then removes older metadata files and segments; the resulting card passes strict `frage check` and clones only the kept objects.
+- `frage compact` refuses a card whose strict verification fails and does not modify it (including stale partial files). Successful compaction repacks live objects into verified staged segments before publishing a new generation, then removes older metadata files and segments; with `--keep-previous` the immediately previous generation and its segments are deliberately retained. The resulting card passes strict `frage check` and clones only the kept objects. Local compaction verifies every live object before deleting unreachable local object files.
 - Tampering with object payloads, segment records, metadata, superblocks or envelope ciphertext is detected via AEAD authentication and keyed object-ID checks.
 
 ## Web interface
@@ -230,21 +234,20 @@ Passphrase ──Argon2id──► key-encryption key ──► unwrap data key
 - `frage serve` opens the local repository with passphrase + TOTP, creates a fresh local-PC session and prints a one-time `/login?token=...` URL. Login sets an `HttpOnly; SameSite=Strict` cookie.
 - All pages require a valid session bound to the repository ID. `frage serve` stays unlocked in memory; restart it after changing repository state with CLI commands.
 - Pages: overview, commits, commit detail with diff, tree/blob browser, branches, tags, pull requests, pull request detail.
-- With `--allow-write`, PR comment/review/merge/close forms require a per-process CSRF token. HTML output is escaped and responses set a restrictive Content-Security-Policy.
+- With `--allow-write`, PR comment/review/merge/close forms, working-tree file create/edit/delete staging, commit, and card push forms require a per-process CSRF token. Paths are normalized, path traversal and `.frage/` metadata paths are rejected, and push uses the local repository's unlocked data key (no passphrase or TOTP secret is held for web use). Binary or large files (over the display limit) are not editable in the browser. HTML output is escaped and responses set a restrictive Content-Security-Policy.
 - Signing out revokes the current local session token.
 
 ## Limitations
 
 - **Raw mode** (`--mode raw`) is not implemented and refuses cleanly; only file mode on a mounted card/USB filesystem works.
-- **ONLY the current metadata generation survives compaction**: after `frage compact`, `frage recover` cannot roll back to pre-compaction metadata generations. Running `compact` on every push would reduce recovery depth; run it deliberately (for example after deleting large branches). Local PC object stores are never compacted.
-- **`rebase` is linear-only and atomic:** merge commits in the replayed range are rejected, conflicts abort without changing refs or files, and there is no interactive resolver or `--continue`/`--abort`. Rebase preserves commit author, message and timestamp but rewrites commit IDs.
-- **No force-push:** rebasing a branch that was already pushed makes it diverge from the card, and subsequent `push` is rejected by fast-forward/divergence checks. Rebase unpushed branches or reconcile manually from a clone.
-- **Diverged branches are refused** by both `pull` and `push`. There are no remote-tracking refs; reconcile divergent history manually from a fresh clone.
-- **Deletion conflict detection compares only the deleted commit.** Deleting a ref then recreating it at the exact same commit cannot be distinguished from the old ref, so a stale deletion intent from another clone may remove the recreated ref. Tags are otherwise immutable on push (same name with a different target is rejected), and card branches only move forward.
+- **Compaction retains limited recovery history:** without `--keep-previous`, `frage compact` leaves only the compacted metadata generation, so `recover` cannot roll back to pre-compaction generations; with `--keep-previous`, only the immediately previous generation is retained. The card generation baseline still applies after compaction.
+- **`rebase` is linear-only and atomic:** merge commits in the replayed range are rejected, conflicts abort without changing refs or files, and there is no interactive conflict-marker resolver or `--continue`/`--abort`. Rebase preserves commit author, message and timestamp but rewrites commit IDs. After rebasing a branch that was already pushed, `push --force` is required to overwrite the card branch.
+- **Force sync is branch-tip replacement, not history merging:** `push --force` overwrites the card branch with the local tip and `pull --force` resets local branches to the card tip, discarding the replaced branch's unshared commits. Tags never move, and forced pull still refuses dirty worktrees and deleting the checked-out branch.
+- **Deletion conflict detection compares only the deleted commit.** Deleting a ref then recreating it at the exact same commit cannot be distinguished from the old ref, so a stale deletion intent from another clone may remove the recreated ref. Tags are otherwise immutable on push (same name with a different target is rejected), and card branches only move forward unless `--force`.
 - **No interactive conflict resolution**; merge conflicts are reported and no refs change.
 - **No automatic PR revision merge**; same-revision conflicts are rejected.
 - **Content is encrypted but not chunk-deduplicated**; content is stored once per object on the card, metadata twice.
-- **Web file editing/commit** is not implemented; only PR actions are available in the browser with `--allow-write`.
+- **Web editing limits:** binary files and large files are CLI-only; the running web server keeps its in-memory repository state and does not auto-refresh after external CLI changes; push from the web uses default sync options (no `--force`/`--accept-rollback`).
 - **No device enrollment, recovery codes, key rotation or passphrase change** commands yet.
 - **No independent security audit**; treat this as an early implementation.
 
@@ -257,12 +260,12 @@ cargo clippy --all-targets
 cargo run -- version
 ```
 
-Current test suite (34 tests) covers:
+Current test suite (38 tests) covers:
 
 - Foundation: key envelopes (including one-corrupt-copy fallback and tamper rejection), superblocks (including one-corrupt-copy fallback), TOTP window, local session isolation, refusal to initialize over an existing repository.
 - Local workflow: init, add/status/commit, log/show/diff/restore, branch/switch, fast-forward and three-way merge, conflict rejection, linear rebase onto updated upstream (commit metadata/parent rewrites, combined tree, up-to-date/fast-forward cases, dirty/conflict/merge-commit guards), tags, PR comments/reviews/merge/close, local check, encrypted local state and tampered-state rejection.
-- Card sync: empty clone, commit/branch/tag/PR push, strict card check, second-PC clone, push/pull fast-forward, PR revision sync, divergent push/pull rejection without card mutation, concurrent PR edit rejection, rollback rejection and `--accept-rollback` reset, branch/tag deletion propagation and recreation, deletion conflict rejection/resolution by pull, `.part` segment staging and cleanup.
-- Compaction: strict refusal on a damaged card without modifying it (including stale partials), live-object reachability pruning (deleted branch objects dropped, merged PR merge commits kept), tombstone/PR preservation, old metadata/segment removal, stale partial cleanup and id avoidance, fresh-clone verification, pull/push after compaction without re-uploading stale local objects, and repeated compaction.
+- Card sync: empty clone, commit/branch/tag/PR push, strict card check, second-PC clone, push/pull fast-forward, PR revision sync, divergent push/pull rejection without card mutation, concurrent PR edit rejection, rollback rejection and `--accept-rollback` reset, branch/tag deletion propagation and recreation, deletion conflict rejection/resolution by pull, `.part` segment staging and cleanup, and `--force` push/pull reconciliation of divergent branches and conflicting pending branch deletions (with tombstone recording and card still strict-check clean).
+- Compaction: strict refusal on a damaged card without modifying it (including stale partials), live-object reachability pruning (deleted branch objects dropped, merged PR merge commits kept), tombstone/PR preservation, old metadata/segment removal, stale partial cleanup and id avoidance, fresh-clone verification, pull/push after compaction without re-uploading stale local objects, repeated compaction, `--keep-previous` retaining the prior generation/segments for recovery fallback, and local `--local` compaction removing unreachable objects while preserving staged blobs and local check/state validity.
 - Recovery: corrupt newest metadata fallback, single corrupt metadata mirror repair, single corrupt superblock repair, single corrupt key-envelope repair, tampered segment detection.
-- Web: session login/cookie auth, overview/commits/commit diff/tree/blob/branches/tags/PR pages, HTML escaping, CSRF rejection, PR comment/review/merge actions, read-only mode rejection, logout revocation.
+- Web: session login/cookie auth, overview/commits/commit diff/tree/blob/branches/tags/PR pages, HTML escaping, CSRF rejection, PR comment/review/merge actions, read-only mode rejection, logout revocation, and `--allow-write` file creation/edit/delete staging, path-traversal/`.frage` rejection, commit and key-based push to a card.
 - CLI end-to-end: spawns the built `frage` binary for `serve --port 0` (one-time login URL, HTTP login, overview, commits, tree/blob and unauthenticated rejection), for `compact <card>` (verifies output and resulting card generation) and for `rebase main` (verifies output, rewritten branch tip and clean materialized worktree). On Windows the `serve` spawn can be slow (around 25 seconds on some machines) because the process stays alive; the other tests complete in a few seconds.
