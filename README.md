@@ -2,7 +2,7 @@
 
 Frage is a local, encrypted, GitHub-style repository designed around a removable SD card or USB drive as the central remote, while the working repository and working tree stay on the PC/laptop SSD.
 
-> **Status: v0.1 file and raw-image mode implementation.** The main local repository workflow (including linear rebase), card sync (with rollback detection, branch/tag deletion propagation, staged segment publication and `--force` reconciliation), content chunk deduplication, card and local compaction, pull requests, corruption checks/recovery, recovery codes, passphrase change/reset, per-device enrollment/revocation, raw-image card storage and a local web interface with file editing, commits and card push are implemented and tested. The on-card format is still early and has not had an independent security audit. Physical raw block-device access, full data-key rotation and interactive conflict resolution are not implemented yet. See [Limitations](#limitations).
+> **Status: v0.1 file and raw-image mode implementation.** The main local repository workflow (including linear rebase and interactive merge/rebase conflict resolution), card sync (with rollback detection, branch/tag deletion propagation, staged segment publication and `--force` reconciliation), content chunk deduplication, card and local compaction, pull requests, corruption checks/recovery, recovery codes, passphrase change/reset, per-device enrollment/revocation, raw-image card storage and a local web interface with file editing, commits and card push are implemented and tested. The on-card format is still early and has not had an independent security audit. Physical raw block-device access and full data-key rotation are not implemented yet. See [Limitations](#limitations).
 
 ## What works
 
@@ -10,7 +10,7 @@ Frage is a local, encrypted, GitHub-style repository designed around a removable
   - Encrypted object store (blobs, trees, commits) under `.frage/OBJECTS/`.
   - Local state in `.frage/STATE.FRAGE`: HEAD, branches, tags, index, remotes, pull requests.
   - Plaintext working tree on the PC.
-  - Status, staging (files, directories, deletions), commits, history, show, diffs, branches, switching, tags, restore, file-level three-way merge and linear branch rebase.
+  - Status, staging (files, directories, deletions), commits, history, show, diffs, branches, switching, tags, restore, file-level three-way merge and linear branch rebase, plus interactive merge/rebase conflict resolution with persisted encrypted pending state, conflict markers, `--continue` and `--abort`.
 - **Card remote**
   - File-mode repository at `<card>/FRAGE/` using full-word layout names, or raw-image mode storing the same encrypted card tree inside one container image file.
   - Raw-image card mode (`frage format card.FRAGE.img --mode raw`): commands extract the image to a private temporary directory and atomically replace the image only after a successful validated mutation; directories, existing files and device-looking paths are refused.
@@ -69,6 +69,22 @@ frage commit --message "feature work"
 frage switch main
 frage merge feature
 frage push
+```
+
+Interactive merge/rebase conflict resolution:
+
+```powershell
+# On conflict, text files get <<<<<<< HEAD / ======= / >>>>>>> markers and exits nonzero.
+frage merge feature
+# Edit the conflicted files, stage resolutions, then finish or cancel:
+frage add conflicted.txt
+frage merge --continue
+frage merge --abort
+
+frage rebase main
+frage add conflicted.txt
+frage rebase --continue
+frage rebase --abort
 ```
 
 Pull requests:
@@ -157,8 +173,8 @@ Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_NEW_P
 | `frage switch <name>` | Switch branch and materialize its files |
 | `frage tag list` / `create <name> [target]` / `delete <name>` | Manage tags |
 | `frage restore <paths...>` | Restore tracked paths from HEAD |
-| `frage merge <source> [--target <branch>]` | Fast-forward or file-level three-way merge into target (default: current branch) |
-| `frage rebase <upstream>` | Replay current branch's linear commits onto `<upstream>` (fast-forwards if behind) |
+| `frage merge <source> [--target <branch>]` / `frage merge --continue` / `frage merge --abort` | Fast-forward or file-level three-way merge into target (default: current branch); conflicts on a checked-out target leave conflict markers and encrypted pending state for `--continue`/`--abort` |
+| `frage rebase <upstream>` / `frage rebase --continue` / `frage rebase --abort` | Replay current branch's linear commits onto `<upstream>` (fast-forwards if behind); conflicts leave partial rebased worktree with markers and pending state for `--continue`/`--abort` |
 | `frage remote add <name> <card-path>` / `list` / `remove <name>` | Manage card remotes |
 | `frage push [remote] [--accept-rollback] [--force]` | Push objects, branches, tags, deletions and PR records to a card (`--force` overwrites divergent card branches and resolves branch deletion conflicts) |
 | `frage pull [remote] [--accept-rollback] [--force]` | Fetch objects, fast-forward branches, apply branch/tag deletions and merge PR revisions from a card (`--force` resets local ahead/diverged branches to card refs) |
@@ -225,8 +241,8 @@ Card repository (file mode):
 - **Compaction:** `frage compact <card>` first requires strict verification to pass (both key-envelope copies, both superblocks, both metadata copies and every referenced object), so a damaged card is left byte-for-byte untouched. It computes the objects reachable from branches, tags and merged PR merge commits; objects left behind by deleted branches/tags are dropped. Reachable objects are streamed into fresh staged `.part` segments, verified, promoted, and published as a new metadata generation; only after publication are old metadata generations, unreferenced segments and stale `.part` files deleted. A crash before publication leaves the old generation intact (staged segments are cleaned by the guard); a crash during cleanup leaves extra old files that the next compaction removes. Compaction raises the card generation, so PCs pull it normally. By default it keeps only the compacted metadata generation, so later `recover` can fall back only to that generation and later ones, not to pre-compaction history; `--keep-previous` retains the immediately previous metadata generation and all segments it references so `recover` can roll back one generation (at the cost of retaining those segments' space until the next compaction). `frage compact --local` verifies every live local object and deletes local encrypted objects unreachable from branches, tags, merged PR merge commits and the index (so staged-but-uncommitted blobs are preserved).
 - Pull fetches missing objects, accepts card branch fast-forwards, keeps local-ahead branches, refuses diverged branches (unless `--force`, which resets them to the card ref), merges tags, applies branch/tag deletions, and updates PRs by revision.
 - PRs sync through the encrypted metadata snapshot. A PR revision is incremented on every local change. Same-revision differing content is rejected on both push and pull; newer revisions win on pull, and push rejects local PRs older than the card. There is no automatic three-way merge of PR comments/reviews.
-- Merge is file-level three-way: a path changed on only one side takes that side, identical changes merge cleanly, otherwise the merge reports conflicts and leaves branches/worktree unchanged. There is no interactive conflict-marker workflow.
-- **Rebase:** `frage rebase <upstream>` fast-forwards when the current branch is behind `upstream` and is a no-op when it already contains it. Otherwise it replays the current branch's linear commits not reachable from `upstream` in order onto the `upstream` tip using the same file-level three-way merge, preserving each commit's author, message and timestamp and writing new commit IDs. A conflict reports the offending commit and paths and aborts without changing refs, index, worktree or writing new objects; a dirty worktree is refused, and merge commits in the replayed range are rejected (use merge instead). There is no interactive conflict resolution or `--continue`/`--abort`.
+- **Merge:** file-level three-way merge. Paths changed on only one side take that side, identical changes merge cleanly, and fast-forwards/up-to-date cases are handled first. With the atomic `merge_branches` API and PR merges, conflicts are reported without changing branches or the worktree. The CLI uses the interactive variant: if the target branch is checked out and conflicts remain, cleanly merged files are applied and each conflicted text file is written with `<<<<<<< HEAD` / `=======` / `>>>>>>> <source-branch>` markers. Binary conflicts (NUL or non-UTF-8) cannot carry text markers and fall back to the ours bytes (or theirs when ours is absent), but the path still requires an explicit `frage add` to resolve. The pending merge is persisted in encrypted local state; while pending, `commit`, branch operations, further merge/rebase and card pull/push are refused. Stage each resolved path with `frage add <path>` (a deletion is resolved by removing the file and staging it), then `frage merge --continue` creates the merge commit, or `frage merge --abort` restores the target tree and clears the pending state. Merging into a branch that is not checked out stays atomic and never writes markers or pending state.
+- **Rebase:** `frage rebase <upstream>` fast-forwards when the current branch is behind `upstream` and is a no-op when it already contains it. Otherwise it replays the current branch's linear commits not reachable from `upstream` in order onto the `upstream` tip using the same file-level three-way merge, preserving each commit's author, message and timestamp and writing new commit IDs. The CLI uses the interactive variant: a conflict stops with marker files in the worktree and a pending rebase persisted in encrypted state, while the branch ref stays at its original tip. `frage rebase --continue` commits the resolved current step and keeps replaying subsequent commits (stopping again if a later commit conflicts); only a fully completed rebase moves the branch ref and clears pending state. `frage rebase --abort` restores the original branch tip's tree and clears markers. Merge commits in the replayed range and dirty worktrees are rejected, and the same pending-state guards block other mutating commands and card sync until the rebase is finished or aborted.
 
 ## Authentication and crypto
 
@@ -282,10 +298,10 @@ Passphrase ──Argon2id──► key-encryption key ──► unwrap data key
 
 - **Raw mode is a single-image container, not raw block-device I/O:** `--mode raw` works on a regular image file; physical block devices and mounted directories are refused. Opening requires temporary free space roughly the size of the card tree, each successful mutation rewrites the image atomically, and corrupted image framing (bad magic/truncation/unsafe paths) prevents opening because individual files cannot be extracted for recovery. There is no inter-process lock on the image.
 - **Compaction retains limited recovery history:** without `--keep-previous`, `frage compact` leaves only the compacted metadata generation, so `recover` cannot roll back to pre-compaction generations; with `--keep-previous`, only the immediately previous generation is retained. The card generation baseline still applies after compaction.
-- **`rebase` is linear-only and atomic:** merge commits in the replayed range are rejected, conflicts abort without changing refs or files, and there is no interactive conflict-marker resolver or `--continue`/`--abort`. Rebase preserves commit author, message and timestamp but rewrites commit IDs. After rebasing a branch that was already pushed, `push --force` is required to overwrite the card branch.
+- **`rebase` is linear-only:** merge commits in the replayed range are rejected, and rebase preserves commit author, message and timestamp but rewrites commit IDs. Rebase is non-atomic in the worktree: a conflict stops with marker files and encrypted pending state until `--continue` or `--abort`, though the branch ref is not moved until completion. After rebasing a branch that was already pushed, `push --force` is required to overwrite the card branch.
 - **Force sync is branch-tip replacement, not history merging:** `push --force` overwrites the card branch with the local tip and `pull --force` resets local branches to the card tip, discarding the replaced branch's unshared commits. Tags never move, and forced pull still refuses dirty worktrees and deleting the checked-out branch.
 - **Deletion conflict detection compares only the deleted commit.** Deleting a ref then recreating it at the exact same commit cannot be distinguished from the old ref, so a stale deletion intent from another clone may remove the recreated ref. Tags are otherwise immutable on push (same name with a different target is rejected), and card branches only move forward unless `--force`.
-- **No interactive conflict resolution**; merge conflicts are reported and no refs change.
+- **Conflict resolution is marker/text only:** merge/rebase conflicts in the CLI write plain `<<<<<<< HEAD` / `=======` / `>>>>>>>` markers per whole conflicted file (not hunk-level diff3), and binary conflicts keep the ours bytes with no markers while still requiring `frage add` to mark resolved. Only the checked-out branch target supports interactive merge conflict resolution; PR merges and merges into non-checked-out branches stay atomic. Pending merge/rebase state is local to the PC and blocks other mutating commands and card pull/push until continued or aborted.
 - **No automatic PR revision merge**; same-revision conflicts are rejected.
 - **Chunk deduplication is fixed-size, not content-defined:** edits shift 64 KiB chunk boundaries from the edit point onward, so only unchanged aligned chunks are reused; the final chunk may be short. Chunking applies to blobs only and requires re-uploading existing cards through normal push; there is no in-place migration tool.
 - **Web editing limits:** binary files and large files are CLI-only; the running web server keeps its in-memory repository state and does not auto-refresh after external CLI changes; push from the web uses default sync options (no `--force`/`--accept-rollback`).
@@ -301,7 +317,7 @@ cargo clippy --all-targets
 cargo run -- version
 ```
 
-Current test suite (58 tests) covers:
+Current test suite (64 tests) covers:
 
 - Foundation: key envelopes (including one-corrupt-copy fallback and tamper rejection), superblocks (including one-corrupt-copy fallback), TOTP window, local session isolation, refusal to initialize over an existing repository.
 - Local workflow: init, add/status/commit, log/show/diff/restore, branch/switch, fast-forward and three-way merge, conflict rejection, linear rebase onto updated upstream (commit metadata/parent rewrites, combined tree, up-to-date/fast-forward cases, dirty/conflict/merge-commit guards), tags, PR comments/reviews/merge/close, local check, encrypted local state and tampered-state rejection.
@@ -311,4 +327,5 @@ Current test suite (58 tests) covers:
 - Raw-image card: container round-trip of files/directories, corrupt/truncated/non-image rejection, unsafe entry-path rejection, refusal to format over directories/existing files/device paths, and a full raw-image workflow covering clone, chunked push, check, second-PC clone, pull, compact, recover and fresh clone persistence.
 - Recovery: legacy envelope deserialization, corrupt newest metadata fallback, single corrupt metadata mirror repair, single corrupt superblock repair, single corrupt key-envelope repair, tampered segment detection; local and card recovery-code generation/rotation/TOTP reveal/passphrase reset, passphrase change preserving slots, device invite/claim/one-time consumption/expiry/device unlock/revocation, and clone with recovery code or enrollment.
 - Web: session login/cookie auth, overview/commits/commit diff/tree/blob/branches/tags/PR pages, HTML escaping, CSRF rejection, PR comment/review/merge actions, read-only mode rejection, logout revocation, and `--allow-write` file creation/edit/delete staging, path-traversal/`.frage` rejection, commit and key-based push to a card.
-- CLI end-to-end: spawns the built `frage` binary for `serve --port 0` (one-time login URL, HTTP login, overview, commits, tree/blob and unauthenticated rejection), for `compact <card>` (verifies output and resulting card generation), for `rebase main` (verifies output, rewritten branch tip and clean materialized worktree) and for the recovery/device/passphrase flow (generate/unlock/totp, recovery clone, invite + enrollment clone, list, passphrase change/reset and device revoke). On Windows the `serve` spawn can be slow and the CLI recovery flow uses production Argon2id (around 50 seconds on some machines); the other tests complete in a few seconds.
+- Interactive conflict resolution: merge conflict markers and persisted encrypted pending state blocking commit/branch/merge/rebase/pull/push, staging resolutions and deletion resolution for modify/delete conflicts, `--abort` restoring the target tree, binary conflicts keeping ours bytes while still needing explicit staging, non-checked-out target merges staying atomic, and multi-commit rebase replay that stops on each conflicting commit, continues to completion and aborts back to the original tip.
+- CLI end-to-end: spawns the built `frage` binary for `serve --port 0` (one-time login URL, HTTP login, overview, commits, tree/blob and unauthenticated rejection), for `compact <card>` (verifies output and resulting card generation), for `rebase main` (verifies output, rewritten branch tip and clean materialized worktree), for interactive `merge`/`rebase` `--continue`/`--abort` (conflict exit status, status output with unresolved paths, resolution + staging + completion or abort) and for the recovery/device/passphrase flow (generate/unlock/totp, recovery clone, invite + enrollment clone, list, passphrase change/reset and device revoke). On Windows the `serve` spawn can be slow and the CLI recovery flow uses production Argon2id (around 50 seconds on some machines); the other tests complete in a few seconds.

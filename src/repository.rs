@@ -128,6 +128,69 @@ pub struct RefTombstone {
     pub deleted_at: u64,
 }
 
+/// Base/ours/theirs entries for one path left conflicted by an interactive
+/// merge or rebase.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictEntry {
+    pub base: Option<IndexEntry>,
+    pub ours: Option<IndexEntry>,
+    pub theirs: Option<IndexEntry>,
+}
+
+/// An in-progress merge or rebase waiting for conflict resolution. Persisted
+/// inside the encrypted local state so `--continue`/`--abort` work from a new
+/// CLI process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "lowercase")]
+pub enum PendingOperation {
+    Merge {
+        source_branch: String,
+        target_branch: String,
+        source_commit: String,
+        target_commit: String,
+        author: String,
+        message: String,
+        conflicts: BTreeMap<String, ConflictEntry>,
+    },
+    Rebase {
+        head_branch: String,
+        original_tip: String,
+        upstream_commit: String,
+        current_commit: String,
+        remaining: Vec<String>,
+        new_parent: String,
+        commits_replayed: usize,
+        conflicts: BTreeMap<String, ConflictEntry>,
+    },
+}
+
+impl PendingOperation {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PendingOperation::Merge { .. } => "merge",
+            PendingOperation::Rebase { .. } => "rebase",
+        }
+    }
+
+    pub fn conflicts(&self) -> &BTreeMap<String, ConflictEntry> {
+        match self {
+            PendingOperation::Merge { conflicts, .. } => conflicts,
+            PendingOperation::Rebase { conflicts, .. } => conflicts,
+        }
+    }
+
+    fn conflicts_mut(&mut self) -> &mut BTreeMap<String, ConflictEntry> {
+        match self {
+            PendingOperation::Merge { conflicts, .. } => conflicts,
+            PendingOperation::Rebase { conflicts, .. } => conflicts,
+        }
+    }
+
+    pub fn conflict_paths(&self) -> Vec<String> {
+        self.conflicts().keys().cloned().collect()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoState {
     pub repo_id: String,
@@ -149,6 +212,9 @@ pub struct RepoState {
     /// Used to detect a card rolled back to an older metadata generation.
     #[serde(default)]
     pub remote_generations: BTreeMap<String, u64>,
+    /// In-progress interactive merge/rebase, if any.
+    #[serde(default)]
+    pub pending: Option<PendingOperation>,
 }
 
 fn default_head() -> String {
@@ -169,6 +235,7 @@ impl RepoState {
             deleted_branches: BTreeMap::new(),
             deleted_tags: BTreeMap::new(),
             remote_generations: BTreeMap::new(),
+            pending: None,
         }
     }
 }
@@ -242,6 +309,18 @@ pub enum MergeOutcome {
     FastForward { commit: String },
     Merged { commit: String },
     Conflict { paths: Vec<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RebaseContinueOutcome {
+    Completed {
+        commit: String,
+        commits_replayed: usize,
+    },
+    Conflict {
+        commit: String,
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,6 +546,44 @@ impl Repository {
 
     pub fn head_commit(&self) -> Option<String> {
         self.state.branches.get(&self.state.head).cloned()
+    }
+
+    pub fn pending_operation(&self) -> Option<&PendingOperation> {
+        self.state.pending.as_ref()
+    }
+
+    pub fn pending_conflicts(&self) -> Vec<String> {
+        self.state
+            .pending
+            .as_ref()
+            .map(|pending| pending.conflict_paths())
+            .unwrap_or_default()
+    }
+
+    pub fn has_pending_operation(&self) -> bool {
+        self.state.pending.is_some()
+    }
+
+    pub(crate) fn ensure_no_pending(&self) -> Result<()> {
+        if let Some(pending) = &self.state.pending {
+            let conflicts = pending.conflict_paths();
+            if conflicts.is_empty() {
+                bail!(
+                    "a {} is in progress; run `frage {} --continue` to finish it or `frage {} --abort` to cancel",
+                    pending.kind(),
+                    pending.kind(),
+                    pending.kind()
+                );
+            }
+            bail!(
+                "a {} is in progress with unresolved conflicts: {}; stage resolutions with `frage add <path>` and run `frage {} --continue`, or run `frage {} --abort`",
+                pending.kind(),
+                conflicts.join(", "),
+                pending.kind(),
+                pending.kind()
+            );
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -747,6 +864,13 @@ impl Repository {
         let mut staged_count = 0usize;
         let mut updates: Vec<(String, IndexEntry)> = Vec::new();
         let mut removals: Vec<String> = Vec::new();
+        let mut touched_conflicts: BTreeSet<String> = BTreeSet::new();
+        let pending_conflicts: BTreeSet<String> = self
+            .state
+            .pending
+            .as_ref()
+            .map(|pending| pending.conflict_paths().into_iter().collect())
+            .unwrap_or_default();
 
         for raw in specs {
             let spec = if raw == "." || raw == "./" {
@@ -754,6 +878,7 @@ impl Repository {
             } else {
                 normalize_repo_path(raw)?
             };
+            let prefix = format!("{spec}/");
             if spec == "." {
                 for path in files.keys() {
                     updates.push((path.clone(), self.stage_file(path, &files[path])?));
@@ -764,9 +889,18 @@ impl Repository {
                         removals.push(existing.clone());
                     }
                 }
+                touched_conflicts.extend(pending_conflicts.iter().cloned());
                 continue;
             }
-            let prefix = format!("{spec}/");
+
+            let spec_conflicts: Vec<String> = pending_conflicts
+                .iter()
+                .filter(|path| *path == &spec || path.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for path in &spec_conflicts {
+                touched_conflicts.insert(path.clone());
+            }
             let matching: Vec<&String> = files
                 .keys()
                 .filter(|p| *p == &spec || p.starts_with(&prefix))
@@ -800,19 +934,25 @@ impl Repository {
                     .filter(|p| *p == &spec || p.starts_with(&prefix))
                     .cloned()
                     .collect();
-                if existing_under.is_empty() {
+                if existing_under.is_empty() && spec_conflicts.is_empty() {
                     bail!("path does not exist and is not tracked: {spec}");
                 }
                 removals.extend(existing_under);
             }
         }
 
-        if !updates.is_empty() || !removals.is_empty() {
+        if !updates.is_empty() || !removals.is_empty() || !touched_conflicts.is_empty() {
             for path in removals {
                 self.state.index.remove(&path);
             }
             for (path, entry) in updates {
                 self.state.index.insert(path, entry);
+            }
+            if let Some(pending) = self.state.pending.as_mut() {
+                let conflicts = pending.conflicts_mut();
+                for path in &touched_conflicts {
+                    conflicts.remove(path);
+                }
             }
             self.save_state()?;
         }
@@ -945,6 +1085,7 @@ impl Repository {
     }
 
     pub fn commit(&mut self, message: &str, author: &str) -> Result<String> {
+        self.ensure_no_pending()?;
         if message.trim().is_empty() {
             bail!("commit message must not be empty");
         }
@@ -1172,6 +1313,7 @@ impl Repository {
     // ------------------------------------------------------------------
 
     pub fn create_branch(&mut self, name: &str, start_point: Option<&str>) -> Result<()> {
+        self.ensure_no_pending()?;
         validate_ref_name(name)?;
         if self.state.branches.contains_key(name) {
             bail!("branch already exists: {name}");
@@ -1189,6 +1331,7 @@ impl Repository {
     }
 
     pub fn delete_branch(&mut self, name: &str) -> Result<()> {
+        self.ensure_no_pending()?;
         if name == self.state.head {
             bail!("cannot delete the currently checked-out branch: {name}");
         }
@@ -1206,6 +1349,7 @@ impl Repository {
     }
 
     pub fn switch_branch(&mut self, name: &str) -> Result<()> {
+        self.ensure_no_pending()?;
         validate_ref_name(name)?;
         let commit = self
             .state
@@ -1222,6 +1366,11 @@ impl Repository {
     }
 
     fn ensure_clean_checkout(&self, target: &BTreeMap<String, IndexEntry>) -> Result<()> {
+        let target_paths: BTreeSet<String> = target.keys().cloned().collect();
+        self.ensure_clean_worktree_for_paths(&target_paths)
+    }
+
+    fn ensure_clean_worktree_for_paths(&self, target_paths: &BTreeSet<String>) -> Result<()> {
         let status = self.status()?;
         if !status.staged.is_empty() || !status.unstaged.is_empty() {
             bail!("working tree has uncommitted changes; commit or restore before switching, merging or rebasing");
@@ -1229,7 +1378,7 @@ impl Repository {
         let conflicts: Vec<String> = status
             .untracked
             .iter()
-            .filter(|path| target.contains_key(*path))
+            .filter(|path| target_paths.contains(*path))
             .cloned()
             .collect();
         if !conflicts.is_empty() {
@@ -1239,6 +1388,67 @@ impl Repository {
             );
         }
         Ok(())
+    }
+
+    /// Refuse to overwrite untracked files when replacing the worktree with
+    /// `target`. Unlike `ensure_clean_checkout`, this allows staged/unstaged
+    /// differences against HEAD because it is used mid-rebase.
+    fn ensure_no_untracked_collisions(&self, target: &BTreeMap<String, IndexEntry>) -> Result<()> {
+        let files = collect_worktree_files(&self.root)?;
+        let collisions: Vec<String> = files
+            .keys()
+            .filter(|path| !self.state.index.contains_key(*path) && target.contains_key(*path))
+            .cloned()
+            .collect();
+        if !collisions.is_empty() {
+            bail!(
+                "checkout would overwrite untracked files: {}",
+                collisions.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Build the staged/worktree map for a conflicted merge or rebase step:
+    /// cleanly merged entries plus one blob per conflicted path containing
+    /// conflict markers (or the fallback side for binary files).
+    fn materialize_conflict_entries(
+        &self,
+        merged: &BTreeMap<String, IndexEntry>,
+        conflicts: &BTreeMap<String, ConflictEntry>,
+        theirs_label: &str,
+    ) -> Result<BTreeMap<String, IndexEntry>> {
+        let mut target = merged.clone();
+        for (path, conflict) in conflicts {
+            let ours_bytes = match &conflict.ours {
+                Some(entry) => Some(self.read_blob(&entry.blob)?),
+                None => None,
+            };
+            let theirs_bytes = match &conflict.theirs {
+                Some(entry) => Some(self.read_blob(&entry.blob)?),
+                None => None,
+            };
+            let bytes = match conflict_marker_bytes(
+                ours_bytes.as_deref(),
+                theirs_bytes.as_deref(),
+                theirs_label,
+            ) {
+                Some(marked) => marked,
+                None => ours_bytes
+                    .clone()
+                    .or_else(|| theirs_bytes.clone())
+                    .unwrap_or_default(),
+            };
+            let mode = conflict
+                .ours
+                .as_ref()
+                .or(conflict.theirs.as_ref())
+                .map(|entry| entry.mode.clone())
+                .unwrap_or_else(|| "100644".to_string());
+            let blob = self.write_blob(&bytes)?;
+            target.insert(path.clone(), IndexEntry { blob, mode });
+        }
+        Ok(target)
     }
 
     fn checkout_entries(&self, target: &BTreeMap<String, IndexEntry>) -> Result<()> {
@@ -1382,6 +1592,7 @@ impl Repository {
         author: &str,
         message: &str,
     ) -> Result<MergeOutcome> {
+        self.ensure_no_pending()?;
         let source_commit = self
             .state
             .branches
@@ -1455,6 +1666,7 @@ impl Repository {
     /// message and timestamp. A conflict, a dirty working tree, or a merge
     /// commit in the replayed range aborts without changing refs or files.
     pub fn rebase_onto(&mut self, upstream: &str) -> Result<RebaseOutcome> {
+        self.ensure_no_pending()?;
         let head_branch = self.state.head.clone();
         let old_tip = self
             .head_commit()
@@ -1546,6 +1758,494 @@ impl Repository {
             commit: new_parent,
             commits_replayed: steps.len(),
         })
+    }
+
+    /// Interactive merge: same outcomes as `merge_branches`, but when the
+    /// checked-out target branch has conflicts the merged worktree is
+    /// materialized with conflict markers and a pending merge is persisted so
+    /// `merge_continue`/`merge_abort` can finish or cancel it. Merging into a
+    /// non-checked-out branch stays atomic and returns `Conflict` unchanged.
+    pub fn merge_branches_interactive(
+        &mut self,
+        source_branch: &str,
+        target_branch: &str,
+        author: &str,
+        message: &str,
+    ) -> Result<MergeOutcome> {
+        self.ensure_no_pending()?;
+        if message.trim().is_empty() {
+            bail!("commit message must not be empty");
+        }
+        let source_commit = self
+            .state
+            .branches
+            .get(source_branch)
+            .cloned()
+            .ok_or_else(|| anyhow!("source branch does not exist: {source_branch}"))?;
+        let target_commit = self
+            .state
+            .branches
+            .get(target_branch)
+            .cloned()
+            .ok_or_else(|| anyhow!("target branch does not exist: {target_branch}"))?;
+
+        if self.is_ancestor(&source_commit, &target_commit)? {
+            return Ok(MergeOutcome::UpToDate);
+        }
+        if self.is_ancestor(&target_commit, &source_commit)? {
+            if self.state.head == target_branch {
+                let entries = self.flatten_commit_tree(&source_commit)?;
+                self.ensure_clean_checkout(&entries)?;
+                self.checkout_entries(&entries)?;
+                self.state.index = entries;
+            }
+            self.state
+                .branches
+                .insert(target_branch.to_string(), source_commit.clone());
+            self.save_state()?;
+            return Ok(MergeOutcome::FastForward {
+                commit: source_commit,
+            });
+        }
+
+        let base_entries = match self.merge_base(&target_commit, &source_commit)? {
+            Some(base) => self.flatten_commit_tree(&base)?,
+            None => BTreeMap::new(),
+        };
+        let ours = self.flatten_commit_tree(&target_commit)?;
+        let theirs = self.flatten_commit_tree(&source_commit)?;
+        let (merged, conflicts) = merge_entry_maps_with_conflicts(&base_entries, &ours, &theirs);
+        if conflicts.is_empty() {
+            if self.state.head == target_branch {
+                self.ensure_clean_checkout(&merged)?;
+            }
+            let tree = self.build_tree_from_entries(&merged)?;
+            let commit = Commit {
+                tree,
+                parents: vec![target_commit.clone(), source_commit.clone()],
+                author: author.to_string(),
+                message: message.to_string(),
+                timestamp: now_unix(),
+            };
+            let commit_id = self.write_json_object(ObjectKind::Commit, &commit)?;
+            if self.state.head == target_branch {
+                self.checkout_entries(&merged)?;
+                self.state.index = merged;
+            }
+            self.state
+                .branches
+                .insert(target_branch.to_string(), commit_id.clone());
+            self.save_state()?;
+            return Ok(MergeOutcome::Merged { commit: commit_id });
+        }
+
+        let paths: Vec<String> = conflicts.keys().cloned().collect();
+        if self.state.head != target_branch {
+            return Ok(MergeOutcome::Conflict { paths });
+        }
+
+        let mut target_paths: BTreeSet<String> = merged.keys().cloned().collect();
+        target_paths.extend(conflicts.keys().cloned());
+        self.ensure_clean_worktree_for_paths(&target_paths)?;
+        let target = self.materialize_conflict_entries(&merged, &conflicts, source_branch)?;
+        self.checkout_entries(&target)?;
+        self.state.index = target;
+        self.state.pending = Some(PendingOperation::Merge {
+            source_branch: source_branch.to_string(),
+            target_branch: target_branch.to_string(),
+            source_commit,
+            target_commit,
+            author: author.to_string(),
+            message: message.to_string(),
+            conflicts,
+        });
+        self.save_state()?;
+        Ok(MergeOutcome::Conflict { paths })
+    }
+
+    /// Finish an interactive merge once every conflict has been staged with
+    /// `add_paths`. Creates the merge commit from the current index.
+    pub fn merge_continue(&mut self) -> Result<String> {
+        let (target_branch, source_commit, target_commit, author, message, conflicts) = match self
+            .state
+            .pending
+            .clone()
+        {
+            Some(PendingOperation::Merge {
+                target_branch,
+                source_commit,
+                target_commit,
+                author,
+                message,
+                conflicts,
+                ..
+            }) => (
+                target_branch,
+                source_commit,
+                target_commit,
+                author,
+                message,
+                conflicts,
+            ),
+            Some(PendingOperation::Rebase { .. }) => {
+                bail!("a rebase is in progress; use `frage rebase --continue` or `frage rebase --abort`")
+            }
+            None => bail!("no merge is in progress"),
+        };
+        if !conflicts.is_empty() {
+            bail!(
+                "merge still has unresolved conflicts: {}; edit and stage each path with `frage add <path>`, or run `frage merge --abort`",
+                conflicts.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        if self.state.head != target_branch {
+            bail!(
+                "pending merge targets branch '{target_branch}', but '{}' is checked out",
+                self.state.head
+            );
+        }
+        let status = self.status()?;
+        if !status.unstaged.is_empty() {
+            bail!(
+                "working tree has unstaged changes; stage resolved files with `frage add <path>` before `frage merge --continue`"
+            );
+        }
+        let tree = self.build_tree_from_entries(&self.state.index)?;
+        let commit = Commit {
+            tree,
+            parents: vec![target_commit, source_commit],
+            author,
+            message,
+            timestamp: now_unix(),
+        };
+        let commit_id = self.write_json_object(ObjectKind::Commit, &commit)?;
+        self.state.branches.insert(target_branch, commit_id.clone());
+        self.state.pending = None;
+        self.save_state()?;
+        Ok(commit_id)
+    }
+
+    /// Cancel an interactive merge: restore the target branch tree into the
+    /// worktree and index, clear conflict marker files, and keep refs untouched.
+    pub fn merge_abort(&mut self) -> Result<()> {
+        let (target_branch, target_commit) = match self.state.pending.clone() {
+            Some(PendingOperation::Merge {
+                target_branch,
+                target_commit,
+                ..
+            }) => (target_branch, target_commit),
+            Some(PendingOperation::Rebase { .. }) => {
+                bail!("a rebase is in progress; use `frage rebase --continue` or `frage rebase --abort`")
+            }
+            None => bail!("no merge is in progress"),
+        };
+        if self.state.head != target_branch {
+            bail!(
+                "pending merge targets branch '{target_branch}', but '{}' is checked out",
+                self.state.head
+            );
+        }
+        let entries = self.flatten_commit_tree(&target_commit)?;
+        self.checkout_entries(&entries)?;
+        self.state.index = entries;
+        self.state.pending = None;
+        self.save_state()?;
+        Ok(())
+    }
+
+    /// Interactive rebase: same fast-forward/up-to-date/dirty-tree rules as
+    /// `rebase_onto`, but commits are rewritten as they replay. On a conflict
+    /// the partial rebased worktree (including conflict markers) is persisted
+    /// with a pending rebase; the branch ref moves only when the rebase
+    /// completes.
+    pub fn rebase_onto_interactive(&mut self, upstream: &str) -> Result<RebaseOutcome> {
+        self.ensure_no_pending()?;
+        let head_branch = self.state.head.clone();
+        let old_tip = self
+            .head_commit()
+            .ok_or_else(|| anyhow!("current branch has no commits to rebase"))?;
+        let upstream_commit = self.resolve_commit(upstream)?;
+
+        if upstream_commit == old_tip || self.is_ancestor(&upstream_commit, &old_tip)? {
+            return Ok(RebaseOutcome::UpToDate);
+        }
+        if self.is_ancestor(&old_tip, &upstream_commit)? {
+            let entries = self.flatten_commit_tree(&upstream_commit)?;
+            self.ensure_clean_checkout(&entries)?;
+            self.checkout_entries(&entries)?;
+            self.state.index = entries;
+            self.state
+                .branches
+                .insert(head_branch, upstream_commit.clone());
+            self.save_state()?;
+            return Ok(RebaseOutcome::FastForward {
+                commit: upstream_commit,
+            });
+        }
+
+        let status = self.status()?;
+        if !status.staged.is_empty() || !status.unstaged.is_empty() {
+            bail!("working tree has uncommitted changes; commit or restore before rebasing");
+        }
+
+        let upstream_ancestors = self.ancestors(&upstream_commit)?;
+        let mut todo = Vec::new();
+        let mut cursor = old_tip.clone();
+        while !upstream_ancestors.contains(&cursor) {
+            let commit = self.read_commit(&cursor)?;
+            if commit.parents.len() > 1 {
+                bail!(
+                    "cannot rebase merge commit {}; use merge instead",
+                    &cursor[..12.min(cursor.len())]
+                );
+            }
+            let parent = commit.parents.first().cloned();
+            todo.push((cursor.clone(), commit));
+            match parent {
+                Some(parent) => cursor = parent,
+                None => break,
+            }
+        }
+        todo.reverse();
+
+        let mut current_entries = self.flatten_commit_tree(&upstream_commit)?;
+        let mut new_parent = upstream_commit.clone();
+        let mut commits_replayed = 0usize;
+        for (index, (id, original)) in todo.iter().enumerate() {
+            let base_entries = match original.parents.first() {
+                Some(parent) => self.flatten_commit_tree(parent)?,
+                None => BTreeMap::new(),
+            };
+            let theirs = self.flatten_commit_tree(id)?;
+            let (merged, conflicts) =
+                merge_entry_maps_with_conflicts(&base_entries, &current_entries, &theirs);
+            if !conflicts.is_empty() {
+                let mut target_paths: BTreeSet<String> = merged.keys().cloned().collect();
+                target_paths.extend(conflicts.keys().cloned());
+                let collisions: Vec<String> = status
+                    .untracked
+                    .iter()
+                    .filter(|path| target_paths.contains(*path))
+                    .cloned()
+                    .collect();
+                if !collisions.is_empty() {
+                    bail!(
+                        "checkout would overwrite untracked files: {}",
+                        collisions.join(", ")
+                    );
+                }
+                let label = &id[..12.min(id.len())];
+                let target = self.materialize_conflict_entries(&merged, &conflicts, label)?;
+                self.checkout_entries(&target)?;
+                self.state.index = target;
+                let remaining: Vec<String> = todo[index + 1..]
+                    .iter()
+                    .map(|(next_id, _)| next_id.clone())
+                    .collect();
+                let paths: Vec<String> = conflicts.keys().cloned().collect();
+                self.state.pending = Some(PendingOperation::Rebase {
+                    head_branch,
+                    original_tip: old_tip.clone(),
+                    upstream_commit: upstream_commit.clone(),
+                    current_commit: id.clone(),
+                    remaining,
+                    new_parent,
+                    commits_replayed,
+                    conflicts,
+                });
+                self.save_state()?;
+                return Ok(RebaseOutcome::Conflict {
+                    commit: id.clone(),
+                    paths,
+                });
+            }
+            let tree = self.build_tree_from_entries(&merged)?;
+            let commit = Commit {
+                tree,
+                parents: vec![new_parent.clone()],
+                author: original.author.clone(),
+                message: original.message.clone(),
+                timestamp: original.timestamp,
+            };
+            new_parent = self.write_json_object(ObjectKind::Commit, &commit)?;
+            commits_replayed += 1;
+            current_entries = merged;
+        }
+
+        self.ensure_clean_checkout(&current_entries)?;
+        self.checkout_entries(&current_entries)?;
+        self.state.index = current_entries;
+        self.state.branches.insert(head_branch, new_parent.clone());
+        self.save_state()?;
+        Ok(RebaseOutcome::Rebased {
+            commit: new_parent,
+            commits_replayed,
+        })
+    }
+
+    /// Finish the current rebase commit after conflicts are staged, then replay
+    /// any remaining commits. Returns `Conflict` again if a later commit
+    /// conflicts; the branch ref is updated only when the rebase completes.
+    pub fn rebase_continue(&mut self) -> Result<RebaseContinueOutcome> {
+        let (
+            head_branch,
+            original_tip,
+            upstream_commit,
+            current_commit,
+            remaining,
+            mut new_parent,
+            mut commits_replayed,
+            conflicts,
+        ) = match self.state.pending.clone() {
+            Some(PendingOperation::Rebase {
+                head_branch,
+                original_tip,
+                upstream_commit,
+                current_commit,
+                remaining,
+                new_parent,
+                commits_replayed,
+                conflicts,
+            }) => (
+                head_branch,
+                original_tip,
+                upstream_commit,
+                current_commit,
+                remaining,
+                new_parent,
+                commits_replayed,
+                conflicts,
+            ),
+            Some(PendingOperation::Merge { .. }) => {
+                bail!(
+                    "a merge is in progress; use `frage merge --continue` or `frage merge --abort`"
+                )
+            }
+            None => bail!("no rebase is in progress"),
+        };
+        if !conflicts.is_empty() {
+            bail!(
+                "rebase still has unresolved conflicts: {}; edit and stage each path with `frage add <path>`, or run `frage rebase --abort`",
+                conflicts.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        if self.state.head != head_branch {
+            bail!(
+                "pending rebase is for branch '{head_branch}', but '{}' is checked out",
+                self.state.head
+            );
+        }
+        let status = self.status()?;
+        if !status.unstaged.is_empty() {
+            bail!(
+                "working tree has unstaged changes; stage resolved files with `frage add <path>` before `frage rebase --continue`"
+            );
+        }
+
+        let mut current_entries = self.state.index.clone();
+        {
+            let original = self.read_commit(&current_commit)?;
+            let tree = self.build_tree_from_entries(&current_entries)?;
+            let commit = Commit {
+                tree,
+                parents: vec![new_parent.clone()],
+                author: original.author,
+                message: original.message,
+                timestamp: original.timestamp,
+            };
+            new_parent = self.write_json_object(ObjectKind::Commit, &commit)?;
+            commits_replayed += 1;
+        }
+
+        let mut index = 0usize;
+        while index < remaining.len() {
+            let id = remaining[index].clone();
+            let original = self.read_commit(&id)?;
+            let base_entries = match original.parents.first() {
+                Some(parent) => self.flatten_commit_tree(parent)?,
+                None => BTreeMap::new(),
+            };
+            let theirs = self.flatten_commit_tree(&id)?;
+            let (merged, next_conflicts) =
+                merge_entry_maps_with_conflicts(&base_entries, &current_entries, &theirs);
+            if !next_conflicts.is_empty() {
+                let label = &id[..12.min(id.len())];
+                let target = self.materialize_conflict_entries(&merged, &next_conflicts, label)?;
+                self.ensure_no_untracked_collisions(&target)?;
+                self.checkout_entries(&target)?;
+                self.state.index = target;
+                let rest = remaining[index + 1..].to_vec();
+                let paths: Vec<String> = next_conflicts.keys().cloned().collect();
+                self.state.pending = Some(PendingOperation::Rebase {
+                    head_branch,
+                    original_tip,
+                    upstream_commit,
+                    current_commit: id.clone(),
+                    remaining: rest,
+                    new_parent,
+                    commits_replayed,
+                    conflicts: next_conflicts,
+                });
+                self.save_state()?;
+                return Ok(RebaseContinueOutcome::Conflict { commit: id, paths });
+            }
+            let tree = self.build_tree_from_entries(&merged)?;
+            let commit = Commit {
+                tree,
+                parents: vec![new_parent.clone()],
+                author: original.author,
+                message: original.message,
+                timestamp: original.timestamp,
+            };
+            new_parent = self.write_json_object(ObjectKind::Commit, &commit)?;
+            commits_replayed += 1;
+            current_entries = merged;
+            index += 1;
+        }
+
+        if current_entries != self.state.index {
+            self.ensure_no_untracked_collisions(&current_entries)?;
+            self.checkout_entries(&current_entries)?;
+        }
+        self.state.index = current_entries;
+        self.state.branches.insert(head_branch, new_parent.clone());
+        self.state.pending = None;
+        self.save_state()?;
+        Ok(RebaseContinueOutcome::Completed {
+            commit: new_parent,
+            commits_replayed,
+        })
+    }
+
+    /// Cancel an interactive rebase: restore the original branch tip's tree
+    /// into the worktree and index, clear marker files, and leave refs as they
+    /// were before the rebase started.
+    pub fn rebase_abort(&mut self) -> Result<()> {
+        let (head_branch, original_tip) = match self.state.pending.clone() {
+            Some(PendingOperation::Rebase {
+                head_branch,
+                original_tip,
+                ..
+            }) => (head_branch, original_tip),
+            Some(PendingOperation::Merge { .. }) => {
+                bail!(
+                    "a merge is in progress; use `frage merge --continue` or `frage merge --abort`"
+                )
+            }
+            None => bail!("no rebase is in progress"),
+        };
+        if self.state.head != head_branch {
+            bail!(
+                "pending rebase is for branch '{head_branch}', but '{}' is checked out",
+                self.state.head
+            );
+        }
+        let entries = self.flatten_commit_tree(&original_tip)?;
+        self.checkout_entries(&entries)?;
+        self.state.index = entries;
+        self.state.pending = None;
+        self.save_state()?;
+        Ok(())
     }
 
     /// Verify every object in the local store and all refs/index pointers.
@@ -1690,12 +2390,24 @@ fn merge_entry_maps(
     ours: &BTreeMap<String, IndexEntry>,
     theirs: &BTreeMap<String, IndexEntry>,
 ) -> (BTreeMap<String, IndexEntry>, Vec<String>) {
+    let (merged, conflicts) = merge_entry_maps_with_conflicts(base_entries, ours, theirs);
+    (merged, conflicts.into_keys().collect())
+}
+
+fn merge_entry_maps_with_conflicts(
+    base_entries: &BTreeMap<String, IndexEntry>,
+    ours: &BTreeMap<String, IndexEntry>,
+    theirs: &BTreeMap<String, IndexEntry>,
+) -> (
+    BTreeMap<String, IndexEntry>,
+    BTreeMap<String, ConflictEntry>,
+) {
     let mut paths: BTreeSet<String> = BTreeSet::new();
     paths.extend(base_entries.keys().cloned());
     paths.extend(ours.keys().cloned());
     paths.extend(theirs.keys().cloned());
     let mut merged = BTreeMap::new();
-    let mut conflicts = Vec::new();
+    let mut conflicts = BTreeMap::new();
     for path in paths {
         let b = base_entries.get(&path);
         let o = ours.get(&path);
@@ -1707,7 +2419,14 @@ fn merge_entry_maps(
         } else if t == b {
             o.cloned()
         } else {
-            conflicts.push(path.clone());
+            conflicts.insert(
+                path.clone(),
+                ConflictEntry {
+                    base: b.cloned(),
+                    ours: o.cloned(),
+                    theirs: t.cloned(),
+                },
+            );
             None
         };
         if let Some(entry) = chosen {
@@ -1715,6 +2434,49 @@ fn merge_entry_maps(
         }
     }
     (merged, conflicts)
+}
+
+fn is_text_conflict_side(bytes: &[u8]) -> bool {
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
+/// Render text conflict markers for one path. Returns `None` when either
+/// existing side is binary (NUL byte or non-UTF-8); callers then fall back to
+/// one side's raw bytes instead of writing markers.
+fn conflict_marker_bytes(
+    ours: Option<&[u8]>,
+    theirs: Option<&[u8]>,
+    theirs_label: &str,
+) -> Option<Vec<u8>> {
+    if let Some(side) = ours {
+        if !is_text_conflict_side(side) {
+            return None;
+        }
+    }
+    if let Some(side) = theirs {
+        if !is_text_conflict_side(side) {
+            return None;
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"<<<<<<< HEAD\n");
+    if let Some(side) = ours {
+        out.extend_from_slice(side);
+        if !side.is_empty() && !side.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(b"=======\n");
+    if let Some(side) = theirs {
+        out.extend_from_slice(side);
+        if !side.is_empty() && !side.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(b">>>>>>> ");
+    out.extend_from_slice(theirs_label.as_bytes());
+    out.push(b'\n');
+    Some(out)
 }
 
 #[derive(Clone, Debug)]

@@ -16,7 +16,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 ## 1. Local repository (PC SSD)
 
 - [x] Encrypted local object store (blobs, trees, commits)
-- [x] Local state: HEAD, branches, tags, index, remotes, pull requests, pending deletion intents, card-generation baseline (encrypted/authenticated in `STATE.FRAGE` under the data key)
+- [x] Local state: HEAD, branches, tags, index, remotes, pull requests, pending merge/rebase resolution state, pending deletion intents, card-generation baseline (encrypted/authenticated in `STATE.FRAGE` under the data key)
 - [x] `frage clone` from an initialized card
 - [x] `frage init` local repository
 - [x] `frage status`
@@ -29,8 +29,8 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] `frage switch` (blocks switching over staged/unstaged changes or untracked overwrite conflicts)
 - [x] `frage tag` list / create / delete
 - [x] `frage restore`
-- [x] `frage merge` (fast-forward + file-level three-way merge, conflict report, clean-tree guard)
-- [x] `frage rebase <upstream>` (linear file-level three-way replay, fast-forward/up-to-date, atomic conflict/dirty/merge-commit guards, tested)
+- [x] `frage merge [<source>] [--target <branch>]` / `frage merge --continue` / `frage merge --abort` (fast-forward + file-level three-way merge, conflict markers on checked-out target, persisted encrypted pending state, resolution staging, deletion resolution, clean-tree guard; non-checked-out targets and PR merges stay atomic)
+- [x] `frage rebase <upstream>` / `frage rebase --continue` / `frage rebase --abort` (linear file-level three-way replay, fast-forward/up-to-date, multi-commit conflict stop/continue/abort with markers and persisted pending state, branch ref moved only on completion, dirty/merge-commit guards)
 
 ## 2. Card remote (GitHub-style central repository)
 
@@ -88,7 +88,8 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Recovery/envelope tests: legacy envelope load, recovery-code wrap/unlock/rotation, device enrollment claim/expiry/one-time consumption/revoke, passphrase change/reset preserving recovery/device/TOTP material, card/local integration and clone with recovery/enrollment
 - [x] Content chunk deduplication (fixed 64 KiB chunks for blobs >= 64 KiB, content-addressed chunk IDs, blob manifests, dedup on push/compaction, chunk-aware check/recover)
 - [x] Tamper/chunk recovery tests: tampered chunk rejected and `recover` falls back to previous generation; compaction prunes unreachable manifests and chunks shared by live blobs are kept
-- [x] Documented limits: content 1x, metadata 2x, fixed-size chunk boundaries, TOTP second factor, raw mode pending, no full key rotation, local/card envelopes separate, revocation cannot erase local copies, no independent audit
+- [x] Interactive merge/rebase tests: conflict marker format (`HEAD`/`=======`/`source branch or commit`), persisted encrypted pending state across reopen, blocking of commit/branch/merge/rebase/pull/push while pending, unstaged and unresolved guards on `--continue`, modify/delete resolution by deletion, `--abort` restoring target/original trees, binary conflicts keeping ours bytes with explicit staging still required, non-checked-out target merge remaining atomic, and multi-commit rebase conflict/continue/abort with linear rewritten history
+- [x] Documented limits: content 1x, metadata 2x, fixed-size chunk boundaries, TOTP second factor, raw mode is a whole-file container without physical block-device I/O, no full key rotation, local/card envelopes separate, revocation cannot erase local copies, whole-file text-only conflict markers/binary ours fallback, pending state local-only, no independent audit
 
 ## 6. Raw mode
 
@@ -98,8 +99,8 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 ## 7. Verification
 
 - [x] Tests for crypto, TOTP, session, objects, trees, merge (unit tests for TOTP/session/web transport + integration tests for crypto/object/tree/merge paths)
-- [x] Integration tests for local workflow (including linear rebase), clone, push, pull, PR, recovery, divergence, corruption fallback and web UI
-- [x] `cargo test` passes (19 library unit tests + 7 foundation + 25 workflow + 3 web + 4 CLI end-to-end = 58 tests)
+- [x] Integration tests for local workflow (including linear rebase and interactive merge/rebase conflict resolution), clone, push, pull, PR, recovery, divergence, corruption fallback and web UI
+- [x] `cargo test` passes (19 library unit tests + 7 foundation + 30 workflow + 3 web + 5 CLI end-to-end = 64 tests)
 - [x] `cargo clippy --all-targets` clean
 - [x] README updated with working command reference, storage/data model, security notes and limitations
 
@@ -114,4 +115,4 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Recovery codes, passphrase change/reset
 - [ ] Full data-key rotation / re-encryption of existing card data
 - [x] Content chunk deduplication (64 KiB fixed chunks, manifests, chunk-aware sync/check/recover/compaction)
-- [ ] Interactive merge/rebase conflict resolution (`--continue`/`--abort`)
+- [x] Interactive merge/rebase conflict resolution (`--continue`/`--abort`, markers, persisted pending state)

@@ -12,8 +12,8 @@ use frage::remote::{
     push_repository_with_options, recover_card, CardCheckReport, SyncOptions,
 };
 use frage::repository::{
-    render_diff, validate_ref_name, MergeOutcome, RebaseOutcome, Repository, LOCAL_DIR_NAME,
-    STATE_FILE_NAME,
+    render_diff, validate_ref_name, MergeOutcome, PendingOperation, RebaseContinueOutcome,
+    RebaseOutcome, Repository, LOCAL_DIR_NAME, STATE_FILE_NAME,
 };
 use frage::session::{self, DEFAULT_SESSION_TTL_SECONDS};
 use frage::store::CardStore;
@@ -144,13 +144,25 @@ enum Command {
     },
     /// Merge a source branch into a target branch (default: current branch).
     Merge {
-        source: String,
+        source: Option<String>,
         #[arg(long)]
         target: Option<String>,
+        /// Continue an interactive merge after staging resolved conflicts.
+        #[arg(long = "continue", conflicts_with = "abort")]
+        continue_operation: bool,
+        /// Abort an in-progress interactive merge.
+        #[arg(long, conflicts_with = "continue_operation")]
+        abort: bool,
     },
     /// Replay the current branch onto another branch, tag or commit.
     Rebase {
-        upstream: String,
+        upstream: Option<String>,
+        /// Continue an interactive rebase after staging resolved conflicts.
+        #[arg(long = "continue", conflicts_with = "abort")]
+        continue_operation: bool,
+        /// Abort an in-progress interactive rebase.
+        #[arg(long, conflicts_with = "continue_operation")]
+        abort: bool,
     },
     /// Manage card remotes.
     Remote {
@@ -376,10 +388,28 @@ fn run() -> Result<()> {
         Command::Switch { name } => cmd_switch(repository.as_deref(), &name),
         Command::Tag { action } => cmd_tag(repository.as_deref(), action),
         Command::Restore { paths } => cmd_restore(repository.as_deref(), paths),
-        Command::Merge { source, target } => {
-            cmd_merge(repository.as_deref(), &source, target.as_deref())
-        }
-        Command::Rebase { upstream } => cmd_rebase(repository.as_deref(), &upstream),
+        Command::Merge {
+            source,
+            target,
+            continue_operation,
+            abort,
+        } => cmd_merge(
+            repository.as_deref(),
+            source.as_deref(),
+            target.as_deref(),
+            continue_operation,
+            abort,
+        ),
+        Command::Rebase {
+            upstream,
+            continue_operation,
+            abort,
+        } => cmd_rebase(
+            repository.as_deref(),
+            upstream.as_deref(),
+            continue_operation,
+            abort,
+        ),
         Command::Remote { action } => cmd_remote(repository.as_deref(), action),
         Command::Push {
             remote,
@@ -1115,6 +1145,7 @@ fn cmd_status(repository: Option<&Path>) -> Result<()> {
     }
     if status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty() {
         println!("Working tree clean.");
+        print_pending_operation(repo.pending_operation());
         return Ok(());
     }
     if !status.staged.is_empty() {
@@ -1135,7 +1166,37 @@ fn cmd_status(repository: Option<&Path>) -> Result<()> {
             println!("  ? {path}");
         }
     }
+    print_pending_operation(repo.pending_operation());
     Ok(())
+}
+
+fn print_pending_operation(pending: Option<&PendingOperation>) {
+    let Some(pending) = pending else {
+        return;
+    };
+    let title = match pending.kind() {
+        "merge" => "Merge",
+        _ => "Rebase",
+    };
+    println!("\n{title} in progress.");
+    let conflicts = pending.conflict_paths();
+    if conflicts.is_empty() {
+        println!(
+            "All conflicts resolved. Run `frage {} --continue` to finish or `frage {} --abort` to cancel.",
+            pending.kind(),
+            pending.kind()
+        );
+    } else {
+        println!("Unresolved conflicts:");
+        for path in conflicts {
+            println!("  U {path}");
+        }
+        println!(
+            "Resolve markers, stage each path with `frage add <path>`, then run `frage {} --continue` (or `frage {} --abort`).",
+            pending.kind(),
+            pending.kind()
+        );
+    }
 }
 
 fn change_marker(status: &str) -> char {
@@ -1291,14 +1352,32 @@ fn cmd_restore(repository: Option<&Path>, paths: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_merge(repository: Option<&Path>, source: &str, target: Option<&str>) -> Result<()> {
+fn cmd_merge(
+    repository: Option<&Path>,
+    source: Option<&str>,
+    target: Option<&str>,
+    continue_operation: bool,
+    abort: bool,
+) -> Result<()> {
     let mut repo = open_local(repository)?;
+    if continue_operation {
+        let commit = repo.merge_continue()?;
+        println!("Merge completed: {}", &commit[..12.min(commit.len())]);
+        return Ok(());
+    }
+    if abort {
+        repo.merge_abort()?;
+        println!("Merge aborted.");
+        return Ok(());
+    }
+    let source = source
+        .ok_or_else(|| anyhow!("merge requires a source branch (or `--continue` / `--abort`)"))?;
     let target = target
         .map(|s| s.to_string())
         .unwrap_or_else(|| repo.state.head.clone());
     let message = format!("Merge branch '{source}' into '{target}'");
     let author = default_author();
-    match repo.merge_branches(source, &target, &author, &message)? {
+    match repo.merge_branches_interactive(source, &target, &author, &message)? {
         MergeOutcome::UpToDate => println!("Already up to date."),
         MergeOutcome::FastForward { commit } => {
             println!(
@@ -1313,15 +1392,63 @@ fn cmd_merge(repository: Option<&Path>, source: &str, target: Option<&str>) -> R
             );
         }
         MergeOutcome::Conflict { paths } => {
+            if repo.has_pending_operation() {
+                eprintln!("Merge stopped with conflicts in: {}", paths.join(", "));
+                eprintln!(
+                    "Resolve the conflict markers in those files, stage each resolved path with `frage add <path>`, then run `frage merge --continue` (or `frage merge --abort`)."
+                );
+            }
             bail!("merge conflicts: {}", paths.join(", "))
         }
     }
     Ok(())
 }
 
-fn cmd_rebase(repository: Option<&Path>, upstream: &str) -> Result<()> {
+fn cmd_rebase(
+    repository: Option<&Path>,
+    upstream: Option<&str>,
+    continue_operation: bool,
+    abort: bool,
+) -> Result<()> {
     let mut repo = open_local(repository)?;
-    match repo.rebase_onto(upstream)? {
+    if continue_operation {
+        match repo.rebase_continue()? {
+            RebaseContinueOutcome::Completed {
+                commit,
+                commits_replayed,
+            } => {
+                println!(
+                    "Rebase completed: {commits_replayed} commit(s) replayed, HEAD is now {}",
+                    &commit[..12.min(commit.len())]
+                );
+            }
+            RebaseContinueOutcome::Conflict { commit, paths } => {
+                eprintln!(
+                    "Rebase stopped with conflicts applying commit {} in: {}",
+                    &commit[..12.min(commit.len())],
+                    paths.join(", ")
+                );
+                eprintln!(
+                    "Resolve the conflict markers in those files, stage each resolved path with `frage add <path>`, then run `frage rebase --continue` (or `frage rebase --abort`)."
+                );
+                bail!(
+                    "rebase conflict applying commit {}: {}",
+                    &commit[..12.min(commit.len())],
+                    paths.join(", ")
+                )
+            }
+        }
+        return Ok(());
+    }
+    if abort {
+        repo.rebase_abort()?;
+        println!("Rebase aborted.");
+        return Ok(());
+    }
+    let upstream = upstream.ok_or_else(|| {
+        anyhow!("rebase requires an upstream branch, tag or commit (or `--continue` / `--abort`)")
+    })?;
+    match repo.rebase_onto_interactive(upstream)? {
         RebaseOutcome::UpToDate => println!("Already up to date."),
         RebaseOutcome::FastForward { commit } => {
             println!(
@@ -1340,6 +1467,14 @@ fn cmd_rebase(repository: Option<&Path>, upstream: &str) -> Result<()> {
             );
         }
         RebaseOutcome::Conflict { commit, paths } => {
+            eprintln!(
+                "Rebase stopped with conflicts applying commit {} in: {}",
+                &commit[..12.min(commit.len())],
+                paths.join(", ")
+            );
+            eprintln!(
+                "Resolve the conflict markers in those files, stage each resolved path with `frage add <path>`, then run `frage rebase --continue` (or `frage rebase --abort`)."
+            );
             bail!(
                 "rebase conflict applying commit {}: {}",
                 &commit[..12.min(commit.len())],

@@ -1300,6 +1300,7 @@ fn clone_from_card(card: CardRemote, destination: &Path) -> Result<CloneReport> 
         deleted_branches: BTreeMap::new(),
         deleted_tags: BTreeMap::new(),
         remote_generations,
+        pending: None,
     };
     state.remotes.insert("sd".to_string(), remote_path);
 
@@ -1366,6 +1367,7 @@ pub fn pull_repository_with_options(
     unix_seconds: u64,
     options: SyncOptions,
 ) -> Result<PullReport> {
+    repo.ensure_no_pending()?;
     let card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
     if card.metadata.repo_id != repo.state.repo_id {
         bail!("card belongs to a different repository");
@@ -1599,6 +1601,7 @@ pub fn push_repository_with_options(
     unix_seconds: u64,
     options: SyncOptions,
 ) -> Result<PushReport> {
+    repo.ensure_no_pending()?;
     let card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
     push_repository_with_card(repo, card, options)
 }
@@ -1610,6 +1613,7 @@ pub fn push_repository_with_local_key(
     card_path: &Path,
     options: SyncOptions,
 ) -> Result<PushReport> {
+    repo.ensure_no_pending()?;
     let card = CardRemote::open_with_data_key(card_path, &repo.data_key, &repo.state.repo_id)?;
     push_repository_with_card(repo, card, options)
 }
@@ -1619,6 +1623,7 @@ fn push_repository_with_card(
     mut card: CardRemote,
     options: SyncOptions,
 ) -> Result<PushReport> {
+    repo.ensure_no_pending()?;
     if card.metadata.repo_id != repo.state.repo_id {
         bail!("card belongs to a different repository");
     }

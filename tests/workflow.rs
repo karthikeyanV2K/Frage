@@ -9,7 +9,9 @@ use frage::remote::{
     pull_repository_with_options, push_repository, push_repository_with_options, recover_card,
     CardRemote, SyncOptions, CHUNK_SIZE,
 };
-use frage::repository::{MergeOutcome, ObjectKind, PullRequestState, RebaseOutcome, Repository};
+use frage::repository::{
+    MergeOutcome, ObjectKind, PullRequestState, RebaseContinueOutcome, RebaseOutcome, Repository,
+};
 use frage::store::CardStore;
 use frage::totp;
 use frage::util::{now_unix, random_hex};
@@ -2929,4 +2931,407 @@ fn raw_image_initialization_rejects_unsafe_targets() {
         )
         .is_err());
     }
+}
+
+#[test]
+fn interactive_merge_conflict_markers_continue_and_sync_guards() {
+    let root = TempDir::new("merge-interactive");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+
+    write(&root.path, "base.txt", "base\n");
+    repo.add_paths(&["base.txt".to_string()]).unwrap();
+    repo.commit("base", "tester").unwrap();
+
+    repo.create_branch("feature", None).unwrap();
+    repo.switch_branch("feature").unwrap();
+    write(&root.path, "conflict.txt", "feature\n");
+    repo.add_paths(&["conflict.txt".to_string()]).unwrap();
+    let feature_commit = repo.commit("feature change", "tester").unwrap();
+
+    repo.switch_branch("main").unwrap();
+    write(&root.path, "conflict.txt", "main\n");
+    repo.add_paths(&["conflict.txt".to_string()]).unwrap();
+    let main_commit = repo.commit("main change", "tester").unwrap();
+
+    match repo
+        .merge_branches_interactive("feature", "main", "tester", "merge feature")
+        .unwrap()
+    {
+        MergeOutcome::Conflict { paths } => assert_eq!(paths, vec!["conflict.txt".to_string()]),
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    assert_eq!(repo.pending_operation().unwrap().kind(), "merge");
+    assert_eq!(repo.pending_conflicts(), vec!["conflict.txt".to_string()]);
+    assert_eq!(
+        read(&root.path, "conflict.txt"),
+        "<<<<<<< HEAD\nmain\n=======\nfeature\n>>>>>>> feature\n"
+    );
+
+    // Pending state is encrypted/persisted and blocks conflicting commands.
+    let mut reopened = open_local(&root, &secret);
+    assert_eq!(
+        reopened.pending_conflicts(),
+        vec!["conflict.txt".to_string()]
+    );
+    let err = reopened.commit("blocked", "tester").unwrap_err();
+    assert!(format!("{err:#}").contains("merge is in progress"));
+    assert!(reopened.create_branch("x", None).is_err());
+    assert!(reopened.switch_branch("feature").is_err());
+    assert!(reopened.delete_branch("feature").is_err());
+    let err = reopened
+        .merge_branches("feature", "main", "tester", "again")
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("merge is in progress"));
+    let err = reopened.rebase_onto("feature").unwrap_err();
+    assert!(format!("{err:#}").contains("merge is in progress"));
+    // Remote sync is refused before touching the card.
+    let missing_card = root.path.join("missing-card");
+    let err = pull_repository(
+        &mut reopened,
+        &missing_card,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("merge is in progress"));
+    let err = push_repository(
+        &mut reopened,
+        &missing_card,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("merge is in progress"));
+
+    // Continue before staging a resolution fails.
+    let err = reopened.merge_continue().unwrap_err();
+    assert!(format!("{err:#}").contains("unresolved conflicts"));
+
+    write(&root.path, "conflict.txt", "resolved\n");
+    reopened.add_paths(&["conflict.txt".to_string()]).unwrap();
+    assert!(reopened.pending_conflicts().is_empty());
+    assert!(reopened.has_pending_operation());
+
+    // Unstaged edits still block continue until staged.
+    write(&root.path, "conflict.txt", "resolved but not staged\n");
+    let err = reopened.merge_continue().unwrap_err();
+    assert!(format!("{err:#}").contains("unstaged"));
+    reopened.add_paths(&["conflict.txt".to_string()]).unwrap();
+
+    let merge_commit = reopened.merge_continue().unwrap();
+    assert!(!reopened.has_pending_operation());
+    assert_eq!(reopened.state.branches.get("main"), Some(&merge_commit));
+    assert_eq!(
+        reopened.state.branches.get("feature"),
+        Some(&feature_commit)
+    );
+    let commit = reopened.read_commit(&merge_commit).unwrap();
+    assert_eq!(commit.parents, vec![main_commit, feature_commit]);
+    assert_eq!(
+        read(&root.path, "conflict.txt"),
+        "resolved but not staged\n"
+    );
+    let status = reopened.status().unwrap();
+    assert!(status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty());
+    assert!(reopened.check_local().is_ok());
+}
+
+#[test]
+fn interactive_merge_abort_and_delete_modify_resolution() {
+    let root = TempDir::new("merge-abort");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+
+    write(&root.path, "keep.txt", "base keep\n");
+    write(&root.path, "gone.txt", "base gone\n");
+    repo.add_paths(&["keep.txt".to_string(), "gone.txt".to_string()])
+        .unwrap();
+    repo.commit("base", "tester").unwrap();
+
+    repo.create_branch("feature", None).unwrap();
+    repo.switch_branch("feature").unwrap();
+    write(&root.path, "keep.txt", "feature keep\n");
+    fs::remove_file(root.path.join("gone.txt")).unwrap();
+    repo.add_paths(&["keep.txt".to_string(), "gone.txt".to_string()])
+        .unwrap();
+    repo.commit("feature edits", "tester").unwrap();
+
+    repo.switch_branch("main").unwrap();
+    write(&root.path, "keep.txt", "main keep\n");
+    write(&root.path, "gone.txt", "main gone\n");
+    repo.add_paths(&["keep.txt".to_string(), "gone.txt".to_string()])
+        .unwrap();
+    let main_before = repo.commit("main edits", "tester").unwrap();
+
+    match repo
+        .merge_branches_interactive("feature", "main", "tester", "merge feature")
+        .unwrap()
+    {
+        MergeOutcome::Conflict { paths } => {
+            assert_eq!(paths, vec!["gone.txt".to_string(), "keep.txt".to_string()])
+        }
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    assert_eq!(
+        read(&root.path, "keep.txt"),
+        "<<<<<<< HEAD\nmain keep\n=======\nfeature keep\n>>>>>>> feature\n"
+    );
+    // Modify/delete conflict still materializes a marker file with an empty
+    // theirs section.
+    assert_eq!(
+        read(&root.path, "gone.txt"),
+        "<<<<<<< HEAD\nmain gone\n=======\n>>>>>>> feature\n"
+    );
+
+    repo.merge_abort().unwrap();
+    assert!(!repo.has_pending_operation());
+    assert_eq!(repo.state.branches.get("main"), Some(&main_before));
+    assert_eq!(read(&root.path, "keep.txt"), "main keep\n");
+    assert_eq!(read(&root.path, "gone.txt"), "main gone\n");
+    let status = repo.status().unwrap();
+    assert!(status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty());
+
+    assert!(matches!(
+        repo.merge_branches_interactive("feature", "main", "tester", "merge feature")
+            .unwrap(),
+        MergeOutcome::Conflict { .. }
+    ));
+    write(&root.path, "keep.txt", "resolved keep\n");
+    repo.add_paths(&["keep.txt".to_string()]).unwrap();
+    assert_eq!(repo.pending_conflicts(), vec!["gone.txt".to_string()]);
+    let err = repo.merge_continue().unwrap_err();
+    assert!(format!("{err:#}").contains("unresolved conflicts"));
+
+    // Deleting the marker file and staging the deletion resolves it.
+    fs::remove_file(root.path.join("gone.txt")).unwrap();
+    repo.add_paths(&["gone.txt".to_string()]).unwrap();
+    assert!(repo.pending_conflicts().is_empty());
+    let merge_commit = repo.merge_continue().unwrap();
+    assert_eq!(repo.state.branches.get("main"), Some(&merge_commit));
+    assert_eq!(read(&root.path, "keep.txt"), "resolved keep\n");
+    assert!(!root.path.join("gone.txt").exists());
+    let entries = repo.flatten_commit_tree(&merge_commit).unwrap();
+    assert!(entries.contains_key("keep.txt"));
+    assert!(!entries.contains_key("gone.txt"));
+    let status = repo.status().unwrap();
+    assert!(status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty());
+}
+
+#[test]
+fn interactive_merge_binary_conflict_keeps_ours_fallback() {
+    let root = TempDir::new("merge-binary");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+
+    write_bytes(&root.path, "data.bin", &[0, 1, 2, 3]);
+    repo.add_paths(&["data.bin".to_string()]).unwrap();
+    repo.commit("base binary", "tester").unwrap();
+
+    repo.create_branch("feature", None).unwrap();
+    repo.switch_branch("feature").unwrap();
+    write_bytes(&root.path, "data.bin", &[0, 1, 2, 9]);
+    repo.add_paths(&["data.bin".to_string()]).unwrap();
+    repo.commit("feature binary", "tester").unwrap();
+
+    repo.switch_branch("main").unwrap();
+    write_bytes(&root.path, "data.bin", &[0, 1, 2, 7]);
+    repo.add_paths(&["data.bin".to_string()]).unwrap();
+    repo.commit("main binary", "tester").unwrap();
+
+    assert!(matches!(
+        repo.merge_branches_interactive("feature", "main", "tester", "merge feature")
+            .unwrap(),
+        MergeOutcome::Conflict { .. }
+    ));
+    // Binary conflicts cannot carry text markers; ours bytes are kept and the
+    // path still requires an explicit `frage add` to resolve.
+    assert_eq!(read_bytes(&root.path, "data.bin"), vec![0, 1, 2, 7]);
+    assert_eq!(repo.pending_conflicts(), vec!["data.bin".to_string()]);
+    write_bytes(&root.path, "data.bin", &[0, 2, 4]);
+    repo.add_paths(&["data.bin".to_string()]).unwrap();
+    let commit = repo.merge_continue().unwrap();
+    let entries = repo.flatten_commit_tree(&commit).unwrap();
+    assert_eq!(
+        repo.read_blob(&entries["data.bin"].blob).unwrap(),
+        vec![0, 2, 4]
+    );
+}
+
+#[test]
+fn interactive_rebase_multi_commit_conflicts_continue_and_abort() {
+    let root = TempDir::new("rebase-interactive");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+
+    write(&root.path, "base.txt", "base\n");
+    repo.add_paths(&["base.txt".to_string()]).unwrap();
+    repo.commit("base", "tester").unwrap();
+
+    repo.create_branch("feature", None).unwrap();
+    repo.switch_branch("feature").unwrap();
+    write(&root.path, "feature.txt", "one\n");
+    repo.add_paths(&["feature.txt".to_string()]).unwrap();
+    let commit1 = repo.commit("feature one", "alice").unwrap();
+    write(&root.path, "shared.txt", "feature shared\n");
+    repo.add_paths(&["shared.txt".to_string()]).unwrap();
+    let commit2 = repo.commit("feature shared", "alice").unwrap();
+    write(&root.path, "shared2.txt", "feature shared2\n");
+    repo.add_paths(&["shared2.txt".to_string()]).unwrap();
+    let commit3 = repo.commit("feature shared2", "alice").unwrap();
+    let old_tip = repo.head_commit().unwrap();
+    assert_eq!(old_tip, commit3);
+
+    repo.switch_branch("main").unwrap();
+    write(&root.path, "shared.txt", "main shared\n");
+    repo.add_paths(&["shared.txt".to_string()]).unwrap();
+    repo.commit("main shared", "bob").unwrap();
+    write(&root.path, "shared2.txt", "main shared2\n");
+    write(&root.path, "main_only.txt", "main only\n");
+    repo.add_paths(&["shared2.txt".to_string(), "main_only.txt".to_string()])
+        .unwrap();
+    let main_tip = repo.commit("main shared2", "bob").unwrap();
+    repo.switch_branch("feature").unwrap();
+
+    match repo.rebase_onto_interactive("main").unwrap() {
+        RebaseOutcome::Conflict { commit, paths } => {
+            assert_eq!(commit, commit2);
+            assert_eq!(paths, vec!["shared.txt".to_string()]);
+        }
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    assert_eq!(repo.pending_operation().unwrap().kind(), "rebase");
+    assert_eq!(repo.state.branches.get("feature"), Some(&old_tip));
+    assert_eq!(read(&root.path, "feature.txt"), "one\n");
+    assert_eq!(read(&root.path, "shared2.txt"), "main shared2\n");
+    assert_eq!(read(&root.path, "main_only.txt"), "main only\n");
+    let marker = read(&root.path, "shared.txt");
+    assert!(
+        marker.starts_with("<<<<<<< HEAD\nmain shared\n=======\nfeature shared\n>>>>>>> "),
+        "{marker}"
+    );
+    assert!(marker.contains(&commit2[..12]), "{marker}");
+
+    // No other mutating local command may run while a rebase is pending.
+    assert!(repo.commit("blocked", "tester").is_err());
+    assert!(repo.create_branch("x", None).is_err());
+    assert!(repo.switch_branch("main").is_err());
+    assert!(repo.delete_branch("feature").is_err());
+    assert!(repo
+        .merge_branches("main", "feature", "tester", "merge")
+        .is_err());
+    assert!(repo.merge_abort().is_err());
+    assert!(repo.merge_continue().is_err());
+
+    // Abort restores the original feature tip and removes files that only
+    // existed in the rebased target/partial result.
+    repo.rebase_abort().unwrap();
+    assert!(!repo.has_pending_operation());
+    assert_eq!(repo.state.branches.get("feature"), Some(&old_tip));
+    assert_eq!(read(&root.path, "shared.txt"), "feature shared\n");
+    assert_eq!(read(&root.path, "shared2.txt"), "feature shared2\n");
+    assert_eq!(read(&root.path, "feature.txt"), "one\n");
+    assert!(!root.path.join("main_only.txt").exists());
+    let status = repo.status().unwrap();
+    assert!(status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty());
+
+    // Re-run: first conflict is commit2, then continuing hits a second conflict
+    // in commit3; branch ref stays unchanged until completion.
+    match repo.rebase_onto_interactive("main").unwrap() {
+        RebaseOutcome::Conflict { commit, .. } => assert_eq!(commit, commit2),
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    write(&root.path, "shared.txt", "resolved shared\n");
+    repo.add_paths(&["shared.txt".to_string()]).unwrap();
+    assert!(repo.pending_conflicts().is_empty());
+    match repo.rebase_continue().unwrap() {
+        RebaseContinueOutcome::Conflict { commit, paths } => {
+            assert_eq!(commit, commit3);
+            assert_eq!(paths, vec!["shared2.txt".to_string()]);
+        }
+        other => panic!("expected second conflict, got {other:?}"),
+    }
+    assert_eq!(repo.state.branches.get("feature"), Some(&old_tip));
+    let marker2 = read(&root.path, "shared2.txt");
+    assert!(
+        marker2.starts_with("<<<<<<< HEAD\nmain shared2\n=======\nfeature shared2\n>>>>>>> "),
+        "{marker2}"
+    );
+    write(&root.path, "shared2.txt", "resolved shared2\n");
+    repo.add_paths(&["shared2.txt".to_string()]).unwrap();
+    let new_tip = match repo.rebase_continue().unwrap() {
+        RebaseContinueOutcome::Completed {
+            commit,
+            commits_replayed,
+        } => {
+            assert_eq!(commits_replayed, 3);
+            commit
+        }
+        other => panic!("expected completion, got {other:?}"),
+    };
+    assert!(!repo.has_pending_operation());
+    assert_eq!(repo.state.branches.get("feature"), Some(&new_tip));
+    assert_eq!(repo.head_commit(), Some(new_tip.clone()));
+    assert_eq!(read(&root.path, "base.txt"), "base\n");
+    assert_eq!(read(&root.path, "feature.txt"), "one\n");
+    assert_eq!(read(&root.path, "shared.txt"), "resolved shared\n");
+    assert_eq!(read(&root.path, "shared2.txt"), "resolved shared2\n");
+    assert_eq!(read(&root.path, "main_only.txt"), "main only\n");
+
+    // Linear rewritten history: commit3' -> commit2' -> commit1' -> main_tip,
+    // preserving original authors, messages and parent version.
+    let rewritten3 = repo.read_commit(&new_tip).unwrap();
+    assert_eq!(rewritten3.message, "feature shared2");
+    assert_eq!(rewritten3.author, "alice");
+    assert_eq!(rewritten3.parents.len(), 1);
+    let rewritten2 = repo.read_commit(&rewritten3.parents[0]).unwrap();
+    assert_eq!(rewritten2.message, "feature shared");
+    assert_eq!(rewritten2.author, "alice");
+    assert_eq!(rewritten2.parents.len(), 1);
+    assert_ne!(rewritten2.parents[0], commit1);
+    let rewritten1 = repo.read_commit(&rewritten2.parents[0]).unwrap();
+    assert_eq!(rewritten1.message, "feature one");
+    assert_eq!(rewritten1.parents, vec![main_tip]);
+    assert!(repo.check_local().is_ok());
+    let status = repo.status().unwrap();
+    assert!(status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty());
+}
+
+#[test]
+fn interactive_merge_non_checked_out_target_stays_atomic() {
+    let root = TempDir::new("merge-non-checked-out");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+
+    write(&root.path, "conflict.txt", "base\n");
+    repo.add_paths(&["conflict.txt".to_string()]).unwrap();
+    repo.commit("base", "tester").unwrap();
+
+    repo.create_branch("feature", None).unwrap();
+    repo.switch_branch("feature").unwrap();
+    write(&root.path, "conflict.txt", "feature\n");
+    repo.add_paths(&["conflict.txt".to_string()]).unwrap();
+    let feature_before = repo.commit("feature change", "tester").unwrap();
+
+    repo.switch_branch("main").unwrap();
+    write(&root.path, "conflict.txt", "main\n");
+    repo.add_paths(&["conflict.txt".to_string()]).unwrap();
+    repo.commit("main change", "tester").unwrap();
+
+    // Merge main into feature while main is checked out: conflict must be
+    // reported without writing markers or pending state to main.
+    match repo
+        .merge_branches_interactive("main", "feature", "tester", "merge main into feature")
+        .unwrap()
+    {
+        MergeOutcome::Conflict { paths } => assert_eq!(paths, vec!["conflict.txt".to_string()]),
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    assert!(!repo.has_pending_operation());
+    assert_eq!(repo.state.branches.get("feature"), Some(&feature_before));
+    assert_eq!(read(&root.path, "conflict.txt"), "main\n");
+    let status = repo.status().unwrap();
+    assert!(status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty());
 }

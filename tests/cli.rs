@@ -492,3 +492,170 @@ fn run_frage(
         String::from_utf8_lossy(&output.stderr).to_string(),
     )
 }
+
+#[test]
+fn cli_interactive_merge_and_rebase_continue_abort() {
+    let root = TempDir::new("cli-conflict");
+    let state = TempDir::new("cli-conflict-state");
+    let secret = totp::generate_secret();
+    let mut repo =
+        Repository::initialize_local(&root.path, PASSPHRASE, &secret[..], KdfConfig::for_tests())
+            .unwrap();
+    fs::write(root.path.join("base.txt"), "base\n").unwrap();
+    repo.add_paths(&["base.txt".to_string()]).unwrap();
+    repo.commit("base", "alice").unwrap();
+    repo.create_branch("feature", None).unwrap();
+    repo.switch_branch("feature").unwrap();
+    fs::write(root.path.join("conflict.txt"), "feature\n").unwrap();
+    repo.add_paths(&["conflict.txt".to_string()]).unwrap();
+    let feature_commit = repo.commit("feature work", "alice").unwrap();
+    repo.switch_branch("main").unwrap();
+    fs::write(root.path.join("conflict.txt"), "main\n").unwrap();
+    repo.add_paths(&["conflict.txt".to_string()]).unwrap();
+    repo.commit("main work", "alice").unwrap();
+    drop(repo);
+
+    let root_s = root.path.to_str().unwrap().to_string();
+    let mut code = totp::code_at(&secret[..], now_unix()).unwrap();
+
+    // Merge conflict leaves markers and pending state, exits nonzero, and
+    // status reports the unresolved path.
+    let envs = [
+        ("FRAGE_PASSPHRASE", PASSPHRASE),
+        ("FRAGE_TOTP", code.as_str()),
+    ];
+    let (ok, _stdout, stderr) = run_frage(
+        &["--repository", &root_s, "merge", "feature"],
+        &envs,
+        &state.path,
+    );
+    assert!(!ok, "merge conflict should fail");
+    assert!(stderr.contains("merge conflicts"), "stderr={stderr}");
+    assert!(stderr.contains("frage merge --continue"), "stderr={stderr}");
+    assert_eq!(
+        fs::read_to_string(root.path.join("conflict.txt")).unwrap(),
+        "<<<<<<< HEAD\nmain\n=======\nfeature\n>>>>>>> feature\n"
+    );
+    let (ok, stdout, stderr) = run_frage(&["--repository", &root_s, "status"], &envs, &state.path);
+    assert!(ok, "status failed: stderr={stderr}");
+    assert!(stdout.contains("Merge in progress."), "stdout={stdout}");
+    assert!(stdout.contains("Unresolved conflicts:"), "stdout={stdout}");
+    assert!(stdout.contains("U conflict.txt"), "stdout={stdout}");
+
+    fs::write(root.path.join("conflict.txt"), "cli resolved\n").unwrap();
+    let (ok, _stdout, stderr) = run_frage(
+        &["--repository", &root_s, "add", "conflict.txt"],
+        &envs,
+        &state.path,
+    );
+    assert!(ok, "add failed: stderr={stderr}");
+    let (ok, stdout, stderr) = run_frage(
+        &["--repository", &root_s, "merge", "--continue"],
+        &envs,
+        &state.path,
+    );
+    assert!(
+        ok,
+        "merge --continue failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("Merge completed:"), "stdout={stdout}");
+    code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let mut repo = Repository::open(&root.path, PASSPHRASE, &code, now_unix()).unwrap();
+    assert!(!repo.has_pending_operation());
+    assert_eq!(repo.state.branches.get("feature"), Some(&feature_commit));
+    assert_eq!(
+        fs::read_to_string(root.path.join("conflict.txt")).unwrap(),
+        "cli resolved\n"
+    );
+    assert!(repo.status().unwrap().unstaged.is_empty());
+
+    // Prepare a conflicting rebase on top of the merge result.
+    repo.switch_branch("feature").unwrap();
+    fs::write(root.path.join("conflict.txt"), "feature two\n").unwrap();
+    repo.add_paths(&["conflict.txt".to_string()]).unwrap();
+    let feature2 = repo.commit("feature two", "alice").unwrap();
+    repo.switch_branch("main").unwrap();
+    fs::write(root.path.join("conflict.txt"), "main two\n").unwrap();
+    repo.add_paths(&["conflict.txt".to_string()]).unwrap();
+    repo.commit("main two", "alice").unwrap();
+    repo.switch_branch("feature").unwrap();
+    drop(repo);
+
+    code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let envs = [
+        ("FRAGE_PASSPHRASE", PASSPHRASE),
+        ("FRAGE_TOTP", code.as_str()),
+    ];
+    let (ok, _stdout, stderr) = run_frage(
+        &["--repository", &root_s, "rebase", "main"],
+        &envs,
+        &state.path,
+    );
+    assert!(!ok, "rebase conflict should fail");
+    assert!(stderr.contains("rebase conflict"), "stderr={stderr}");
+    assert!(
+        stderr.contains("frage rebase --continue"),
+        "stderr={stderr}"
+    );
+    let marked = fs::read_to_string(root.path.join("conflict.txt")).unwrap();
+    assert!(
+        marked.starts_with("<<<<<<< HEAD\nmain two\n=======\nfeature two\n>>>>>>> "),
+        "{marked}"
+    );
+
+    let (ok, stdout, stderr) = run_frage(
+        &["--repository", &root_s, "rebase", "--abort"],
+        &envs,
+        &state.path,
+    );
+    assert!(ok, "rebase --abort failed: stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("Rebase aborted."), "stdout={stdout}");
+    code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let repo = Repository::open(&root.path, PASSPHRASE, &code, now_unix()).unwrap();
+    assert!(!repo.has_pending_operation());
+    assert_eq!(repo.state.branches.get("feature"), Some(&feature2));
+    assert_eq!(
+        fs::read_to_string(root.path.join("conflict.txt")).unwrap(),
+        "feature two\n"
+    );
+    drop(repo);
+
+    code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let envs = [
+        ("FRAGE_PASSPHRASE", PASSPHRASE),
+        ("FRAGE_TOTP", code.as_str()),
+    ];
+    let (ok, _stdout, stderr) = run_frage(
+        &["--repository", &root_s, "rebase", "main"],
+        &envs,
+        &state.path,
+    );
+    assert!(!ok, "rebase conflict should fail again: stderr={stderr}");
+    fs::write(root.path.join("conflict.txt"), "cli rebase resolved\n").unwrap();
+    let (ok, _stdout, stderr) = run_frage(
+        &["--repository", &root_s, "add", "conflict.txt"],
+        &envs,
+        &state.path,
+    );
+    assert!(ok, "add failed: stderr={stderr}");
+    let (ok, stdout, stderr) = run_frage(
+        &["--repository", &root_s, "rebase", "--continue"],
+        &envs,
+        &state.path,
+    );
+    assert!(
+        ok,
+        "rebase --continue failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("Rebase completed:"), "stdout={stdout}");
+    code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let repo = Repository::open(&root.path, PASSPHRASE, &code, now_unix()).unwrap();
+    assert!(!repo.has_pending_operation());
+    assert_ne!(repo.state.branches.get("feature"), Some(&feature2));
+    assert_eq!(
+        fs::read_to_string(root.path.join("conflict.txt")).unwrap(),
+        "cli rebase resolved\n"
+    );
+    let status = repo.status().unwrap();
+    assert!(status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty());
+}
