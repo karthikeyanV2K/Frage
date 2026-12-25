@@ -26,12 +26,25 @@ pub const METADATA_FILE_KIND: &str = "metadata";
 /// below 1 GiB so a segment file stays safe on FAT32 even with crypto overhead.
 const MAX_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
 const SEGMENT_RECORD_PREFIX: usize = 40; // 20-byte object id as 40 hex chars
+/// Content chunk size for chunk-deduplicated blobs on the card.
+pub const CHUNK_SIZE: usize = 64 * 1024;
+/// Record marker for a content chunk record (ordinary objects use 1..=4).
+const CHUNK_MARKER: u8 = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteObjectLoc {
     pub segment: u64,
     pub index: u64,
     pub offset: u64,
+    pub length: u64,
+}
+
+/// Manifest for a large blob stored as content-addressed chunks on the card.
+/// The blob's object id, entries and length are all authenticated by the
+/// encrypted metadata snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlobManifest {
+    pub chunks: Vec<String>,
     pub length: u64,
 }
 
@@ -50,6 +63,12 @@ pub struct CardMetadata {
     pub pull_requests: Vec<PullRequest>,
     pub next_pull_request_id: u64,
     pub objects: BTreeMap<String, RemoteObjectLoc>,
+    /// Content-addressed encrypted chunk records used by large blob manifests.
+    #[serde(default)]
+    pub chunks: BTreeMap<String, RemoteObjectLoc>,
+    /// Large blob manifests keyed by their normal blob object id.
+    #[serde(default)]
+    pub manifests: BTreeMap<String, BlobManifest>,
     pub next_segment: u64,
     pub created_at: u64,
 }
@@ -68,9 +87,30 @@ impl CardMetadata {
             pull_requests: Vec::new(),
             next_pull_request_id: 1,
             objects: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            manifests: BTreeMap::new(),
             next_segment: 0,
             created_at: now_unix(),
         }
+    }
+
+    pub fn has_object(&self, id: &str) -> bool {
+        self.objects.contains_key(id) || self.manifests.contains_key(id)
+    }
+
+    /// Every object id stored on the card (direct objects plus chunked blobs).
+    pub fn all_object_ids(&self) -> Vec<String> {
+        let mut ids = BTreeSet::new();
+        ids.extend(self.objects.keys().cloned());
+        ids.extend(self.manifests.keys().cloned());
+        ids.into_iter().collect()
+    }
+
+    fn validate_id_format(id: &str, what: &str) -> Result<()> {
+        if id.len() != SEGMENT_RECORD_PREFIX || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("card metadata has an invalid {what} id: {id}");
+        }
+        Ok(())
     }
 
     fn validate(&self, expected_repo_id: &str) -> Result<()> {
@@ -100,6 +140,47 @@ impl CardMetadata {
             }
             if self.deleted_tags[name].commit.len() != 40 {
                 bail!("card metadata has an invalid tombstone commit for tag '{name}'");
+            }
+        }
+        for id in self.objects.keys() {
+            Self::validate_id_format(id, "object")?;
+            if self.manifests.contains_key(id) {
+                bail!("card metadata lists object {id} as both direct and chunked");
+            }
+        }
+        for id in self.chunks.keys() {
+            Self::validate_id_format(id, "chunk")?;
+        }
+        let mut referenced_chunks = BTreeSet::new();
+        for (id, manifest) in &self.manifests {
+            Self::validate_id_format(id, "manifest")?;
+            if manifest.chunks.is_empty() {
+                bail!("chunked blob manifest {id} has no chunks");
+            }
+            if manifest.length < CHUNK_SIZE as u64 {
+                bail!("chunked blob manifest {id} is smaller than the chunk threshold");
+            }
+            let mut total = 0u64;
+            for chunk_id in &manifest.chunks {
+                Self::validate_id_format(chunk_id, "chunk")?;
+                if !self.chunks.contains_key(chunk_id) {
+                    bail!("chunked blob manifest {id} references missing chunk {chunk_id}");
+                }
+                referenced_chunks.insert(chunk_id.clone());
+                total = total.saturating_add(CHUNK_SIZE as u64);
+            }
+            if manifest.length == 0 || manifest.length > total {
+                bail!("chunked blob manifest {id} has an invalid length");
+            }
+            let max_chunks = manifest.chunks.len().saturating_sub(1);
+            let max_covered = max_chunks.saturating_mul(CHUNK_SIZE) as u64;
+            if max_covered >= manifest.length {
+                bail!("chunked blob manifest {id} has more chunks than needed for its length");
+            }
+        }
+        for chunk_id in self.chunks.keys() {
+            if !referenced_chunks.contains(chunk_id) {
+                bail!("card metadata has unreferenced chunk {chunk_id}");
             }
         }
         Ok(())
@@ -135,12 +216,43 @@ fn record_aad(repo_id: &str, segment: u64, index: u64) -> Vec<u8> {
     format!("{FORMAT}|segment-record|{repo_id}|{segment}|{index}").into_bytes()
 }
 
-fn compute_object_id(id_key: &[u8; 32], kind: ObjectKind, data: &[u8]) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordKind {
+    Object(ObjectKind),
+    Chunk,
+}
+
+impl RecordKind {
+    fn marker(self) -> u8 {
+        match self {
+            RecordKind::Object(kind) => kind.marker(),
+            RecordKind::Chunk => CHUNK_MARKER,
+        }
+    }
+
+    fn from_marker(marker: u8) -> Result<Self> {
+        if marker == CHUNK_MARKER {
+            Ok(RecordKind::Chunk)
+        } else {
+            Ok(RecordKind::Object(ObjectKind::from_marker(marker)?))
+        }
+    }
+}
+
+fn compute_record_id(id_key: &[u8; 32], kind: RecordKind, data: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new_keyed(id_key);
     hasher.update(&[kind.marker()]);
     hasher.update(data);
     let hash = hasher.finalize();
     crate::util::hex(&hash.as_bytes()[..20])
+}
+
+fn compute_object_id(id_key: &[u8; 32], kind: ObjectKind, data: &[u8]) -> String {
+    compute_record_id(id_key, RecordKind::Object(kind), data)
+}
+
+fn compute_chunk_id(id_key: &[u8; 32], data: &[u8]) -> String {
+    compute_record_id(id_key, RecordKind::Chunk, data)
 }
 
 fn metadata_rel_path(generation: u64) -> (String, String) {
@@ -338,20 +450,31 @@ impl CardRemote {
         })
     }
 
-    /// Read and verify one object from its segment location.
+    /// Read and verify one object from its segment location(s). Large blobs
+    /// stored as chunk manifests are reassembled, length-checked and
+    /// verified against the blob object id.
     pub fn read_object(&self, id: &str) -> Result<(ObjectKind, String, Vec<u8>)> {
-        let loc = self
-            .metadata
-            .objects
-            .get(id)
-            .ok_or_else(|| anyhow!("object {id} is not present on the card"))?;
-        read_object_record(
-            &self.repo_dir,
-            &self.data_key,
-            &self.metadata.repo_id,
-            loc,
-            Some(id),
-        )
+        if let Some(loc) = self.metadata.objects.get(id) {
+            return read_object_record(
+                &self.repo_dir,
+                &self.data_key,
+                &self.metadata.repo_id,
+                loc,
+                Some(id),
+            );
+        }
+        if let Some(manifest) = self.metadata.manifests.get(id) {
+            let data = read_manifest_blob(
+                &self.repo_dir,
+                &self.data_key,
+                &self.metadata.repo_id,
+                &self.metadata,
+                id,
+                manifest,
+            )?;
+            return Ok((ObjectKind::Blob, id.to_string(), data));
+        }
+        Err(anyhow!("object {id} is not present on the card"))
     }
 
     /// Write a new metadata generation (both copies + superblocks) after all
@@ -468,11 +591,24 @@ impl SegmentWriter {
     }
 
     fn append(&mut self, kind: ObjectKind, id: &str, data: &[u8]) -> Result<RemoteObjectLoc> {
+        self.append_record(RecordKind::Object(kind), id, data)
+    }
+
+    fn append_chunk(&mut self, id: &str, data: &[u8]) -> Result<RemoteObjectLoc> {
+        self.append_record(RecordKind::Chunk, id, data)
+    }
+
+    fn append_record(
+        &mut self,
+        kind: RecordKind,
+        id: &str,
+        data: &[u8],
+    ) -> Result<RemoteObjectLoc> {
         let plaintext_len = 1 + SEGMENT_RECORD_PREFIX + data.len();
         let mut plaintext = Vec::with_capacity(plaintext_len);
         plaintext.push(kind.marker());
         if id.len() != SEGMENT_RECORD_PREFIX {
-            bail!("invalid object id length");
+            bail!("invalid record id length");
         }
         plaintext.extend_from_slice(id.as_bytes());
         plaintext.extend_from_slice(data);
@@ -517,6 +653,121 @@ impl SegmentWriter {
         })?;
         Ok(())
     }
+}
+
+struct SegmentSinkSummary {
+    segments_written: usize,
+    next_segment: u64,
+    created_segments: BTreeSet<u64>,
+}
+
+/// Streams new segment records across segment rollover while tracking staged
+/// files. Always declared after `PushStaging` so an open writer is closed
+/// before the staging guard removes files on error.
+struct SegmentSink<'a> {
+    repo_dir: &'a Path,
+    dek: &'a [u8; KEY_LEN],
+    repo_id: &'a str,
+    staging: &'a mut PushStaging,
+    current: Option<SegmentWriter>,
+    next_segment: u64,
+    segments_written: usize,
+    created_segments: BTreeSet<u64>,
+}
+
+impl<'a> SegmentSink<'a> {
+    fn new(
+        repo_dir: &'a Path,
+        dek: &'a [u8; KEY_LEN],
+        repo_id: &'a str,
+        staging: &'a mut PushStaging,
+        start_segment: u64,
+    ) -> Self {
+        Self {
+            repo_dir,
+            dek,
+            repo_id,
+            staging,
+            current: None,
+            next_segment: start_segment,
+            segments_written: 0,
+            created_segments: BTreeSet::new(),
+        }
+    }
+
+    fn record_size(data: &[u8]) -> u64 {
+        1 + SEGMENT_RECORD_PREFIX as u64 + data.len() as u64
+    }
+
+    fn append_record(
+        &mut self,
+        kind: RecordKind,
+        id: &str,
+        data: &[u8],
+    ) -> Result<RemoteObjectLoc> {
+        let need_new = match &self.current {
+            None => true,
+            Some(writer) => {
+                writer.bytes_written() > 0
+                    && writer.bytes_written() + Self::record_size(data) > MAX_SEGMENT_BYTES
+            }
+        };
+        if need_new {
+            if let Some(writer) = self.current.take() {
+                writer.finish()?;
+                self.segments_written += 1;
+            }
+            let segment_id = self.next_segment;
+            self.next_segment += 1;
+            let writer = SegmentWriter::create(self.repo_dir, self.dek, self.repo_id, segment_id)?;
+            self.staging.track(&writer.part_path, &writer.final_path);
+            self.created_segments.insert(segment_id);
+            self.current = Some(writer);
+        }
+        let writer = self.current.as_mut().expect("writer exists");
+        match kind {
+            RecordKind::Object(kind) => writer.append(kind, id, data),
+            RecordKind::Chunk => writer.append_chunk(id, data),
+        }
+    }
+
+    fn finish(mut self) -> Result<SegmentSinkSummary> {
+        if let Some(writer) = self.current.take() {
+            writer.finish()?;
+            self.segments_written += 1;
+        }
+        Ok(SegmentSinkSummary {
+            segments_written: self.segments_written,
+            next_segment: self.next_segment,
+            created_segments: self.created_segments,
+        })
+    }
+}
+
+/// Split a large blob into `CHUNK_SIZE` content chunks, append the chunk
+/// records that are not already stored in `chunks`, and return the manifest
+/// for the blob. Chunk ids are content-addressed (keyed BLAKE3 over the chunk
+/// bytes), so identical chunks are written only once.
+fn write_chunked_blob(
+    sink: &mut SegmentSink<'_>,
+    id_key: &[u8; 32],
+    chunks: &mut BTreeMap<String, RemoteObjectLoc>,
+    data: &[u8],
+) -> Result<BlobManifest> {
+    debug_assert!(data.len() >= CHUNK_SIZE);
+    let mut chunk_ids = Vec::with_capacity(data.len().div_ceil(CHUNK_SIZE));
+    for chunk in data.chunks(CHUNK_SIZE) {
+        let chunk_id = compute_chunk_id(id_key, chunk);
+        if !chunks.contains_key(&chunk_id) {
+            let loc = sink.append_record(RecordKind::Chunk, &chunk_id, chunk)?;
+            chunks.insert(chunk_id.clone(), loc);
+        }
+        chunk_ids.push(chunk_id);
+    }
+    Ok(BlobManifest {
+        chunks: chunk_ids,
+        length: data.len() as u64,
+    })
 }
 
 /// Tracks newly staged segment files for one push. Until `disarm` is called,
@@ -639,29 +890,29 @@ fn verify_segment_records(
 fn parse_record_plaintext(
     plaintext: &[u8],
     id_key: &[u8; 32],
-) -> Result<(ObjectKind, String, Vec<u8>)> {
+) -> Result<(RecordKind, String, Vec<u8>)> {
     if plaintext.len() < 1 + SEGMENT_RECORD_PREFIX {
         bail!("segment record is too short");
     }
-    let kind = ObjectKind::from_marker(plaintext[0])?;
+    let kind = RecordKind::from_marker(plaintext[0])?;
     let id = std::str::from_utf8(&plaintext[1..1 + SEGMENT_RECORD_PREFIX])
-        .context("object id in segment record is not UTF-8")?
+        .context("record id in segment record is not UTF-8")?
         .to_string();
     let data = plaintext[1 + SEGMENT_RECORD_PREFIX..].to_vec();
-    let computed = compute_object_id(id_key, kind, &data);
+    let computed = compute_record_id(id_key, kind, &data);
     if computed != id {
-        bail!("segment record object id mismatch");
+        bail!("segment record id mismatch");
     }
     Ok((kind, id, data))
 }
 
-fn read_object_record(
+fn read_record(
     repo_dir: &Path,
     dek: &[u8; KEY_LEN],
     repo_id: &str,
     loc: &RemoteObjectLoc,
     expected_id: Option<&str>,
-) -> Result<(ObjectKind, String, Vec<u8>)> {
+) -> Result<(RecordKind, String, Vec<u8>)> {
     let path = repo_dir
         .join(CONTENT_SEGMENTS_DIR)
         .join(format!("{:08}.FRAGE", loc.segment));
@@ -684,10 +935,73 @@ fn read_object_record(
     let (kind, id, data) = parse_record_plaintext(&plaintext, &id_k)?;
     if let Some(expected) = expected_id {
         if id != expected {
-            bail!("segment record holds object {id}, expected {expected}");
+            bail!("segment record holds {id}, expected {expected}");
         }
     }
     Ok((kind, id, data))
+}
+
+fn read_object_record(
+    repo_dir: &Path,
+    dek: &[u8; KEY_LEN],
+    repo_id: &str,
+    loc: &RemoteObjectLoc,
+    expected_id: Option<&str>,
+) -> Result<(ObjectKind, String, Vec<u8>)> {
+    match read_record(repo_dir, dek, repo_id, loc, expected_id)? {
+        (RecordKind::Object(kind), id, data) => Ok((kind, id, data)),
+        (RecordKind::Chunk, id, _) => {
+            bail!("segment record holds chunk {id}, expected an object")
+        }
+    }
+}
+
+fn read_chunk_record(
+    repo_dir: &Path,
+    dek: &[u8; KEY_LEN],
+    repo_id: &str,
+    loc: &RemoteObjectLoc,
+    expected_id: Option<&str>,
+) -> Result<(String, Vec<u8>)> {
+    match read_record(repo_dir, dek, repo_id, loc, expected_id)? {
+        (RecordKind::Chunk, id, data) => Ok((id, data)),
+        (RecordKind::Object(kind), id, _) => bail!(
+            "segment record holds object {id}, expected a content chunk (marker {})",
+            kind.marker()
+        ),
+    }
+}
+
+/// Read, decrypt and verify a chunked blob from its manifest: every chunk
+/// record is authenticated, the concatenated length must match, and the
+/// reconstructed payload must hash to the manifest's blob object id.
+fn read_manifest_blob(
+    repo_dir: &Path,
+    dek: &[u8; KEY_LEN],
+    repo_id: &str,
+    metadata: &CardMetadata,
+    id: &str,
+    manifest: &BlobManifest,
+) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    for chunk_id in &manifest.chunks {
+        let loc = metadata.chunks.get(chunk_id).ok_or_else(|| {
+            anyhow!("chunked blob manifest {id} references missing chunk {chunk_id}")
+        })?;
+        let (actual, chunk) = read_chunk_record(repo_dir, dek, repo_id, loc, Some(chunk_id))?;
+        if actual != *chunk_id {
+            bail!("card chunk id mismatch for {chunk_id}");
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if data.len() as u64 != manifest.length {
+        bail!("chunked blob {id} length does not match its manifest");
+    }
+    let computed = compute_object_id(&id_key(dek), ObjectKind::Blob, &data);
+    if computed != id {
+        bail!("chunked blob id mismatch for {id}");
+    }
+    Ok(data)
 }
 
 fn next_free_segment_id(repo_dir: &Path, start: u64) -> Result<u64> {
@@ -970,13 +1284,13 @@ fn clone_from_card(card: CardRemote, destination: &Path) -> Result<CloneReport> 
     )?;
 
     let mut fetched = 0usize;
-    for id in card.metadata.objects.keys() {
-        let (kind, actual_id, data) = card.read_object(id)?;
-        if &actual_id != id {
+    for id in card.metadata.all_object_ids() {
+        let (kind, actual_id, data) = card.read_object(&id)?;
+        if actual_id != id {
             bail!("card object id mismatch for {id}");
         }
         let written = repo.write_object(kind, &data)?;
-        if &written != id {
+        if written != id {
             bail!("local object id mismatch for {id}");
         }
         fetched += 1;
@@ -1035,16 +1349,16 @@ pub fn pull_repository_with_options(
     // Fetch missing objects first. Unreferenced local files are harmless if a
     // later conflict aborts the pull.
     let mut fetched = 0usize;
-    for id in card.metadata.objects.keys() {
-        if repo.has_object(id) {
+    for id in card.metadata.all_object_ids() {
+        if repo.has_object(&id) {
             continue;
         }
-        let (kind, actual_id, data) = card.read_object(id)?;
-        if &actual_id != id {
+        let (kind, actual_id, data) = card.read_object(&id)?;
+        if actual_id != id {
             bail!("card object id mismatch for {id}");
         }
         let written = repo.write_object(kind, &data)?;
-        if &written != id {
+        if written != id {
             bail!("local object id mismatch for {id}");
         }
         fetched += 1;
@@ -1221,6 +1535,11 @@ pub fn pull_repository_with_options(
 pub struct PushReport {
     pub generation: u64,
     pub objects_pushed: usize,
+    /// New content chunks written during this push.
+    pub chunks_pushed: usize,
+    /// Content chunks reused from earlier pushes or earlier in this push
+    /// (content-addressed deduplication).
+    pub chunks_reused: usize,
     pub segments_written: usize,
     pub branches_updated: usize,
     pub branches_deleted: usize,
@@ -1453,19 +1772,28 @@ fn push_repository_with_card(
     let (stale_removed, stale_next) = clean_stale_partials(&card.repo_dir)?;
     let _ = stale_removed;
     let mut objects = card.metadata.objects.clone();
+    let mut chunks = card.metadata.chunks.clone();
+    let mut manifests = card.metadata.manifests.clone();
     let start_segment =
         next_free_segment_id(&card.repo_dir, card.metadata.next_segment)?.max(stale_next);
-    let mut next_segment = start_segment;
-    // Declared before `current` so on error the open segment writer is dropped
+    let card_id_key = id_key(&card.data_key);
+    // Declared before `sink` so on error the open segment writer is dropped
     // (closing its file handle) before the guard removes staged files. On
     // Windows an open file cannot be deleted.
     let mut staging = PushStaging::new();
-    let mut current: Option<SegmentWriter> = None;
-    let mut segments_written = 0usize;
+    let mut sink = SegmentSink::new(
+        &card.repo_dir,
+        &card.data_key,
+        &card.metadata.repo_id,
+        &mut staging,
+        start_segment,
+    );
     let mut objects_pushed = 0usize;
+    let mut chunks_pushed = 0usize;
+    let mut chunks_reused = 0usize;
 
     for id in local_ids {
-        if objects.contains_key(&id) {
+        if objects.contains_key(&id) || manifests.contains_key(&id) {
             continue;
         }
         let (kind, data) = repo.read_object(&id)?;
@@ -1473,39 +1801,22 @@ fn push_repository_with_card(
         if expected != id {
             bail!("local object {id} failed id verification");
         }
-        let need_new = match &current {
-            None => true,
-            Some(writer) => {
-                writer.bytes_written() > 0
-                    && writer.bytes_written() + 1 + SEGMENT_RECORD_PREFIX as u64 + data.len() as u64
-                        > MAX_SEGMENT_BYTES
-            }
-        };
-        if need_new {
-            if let Some(writer) = current.take() {
-                writer.finish()?;
-                segments_written += 1;
-            }
-            let segment_id = next_segment;
-            next_segment += 1;
-            let writer = SegmentWriter::create(
-                &card.repo_dir,
-                &card.data_key,
-                &card.metadata.repo_id,
-                segment_id,
-            )?;
-            staging.track(&writer.part_path, &writer.final_path);
-            current = Some(writer);
+        if kind == ObjectKind::Blob && data.len() >= CHUNK_SIZE {
+            // Large blobs are stored as content-addressed chunks plus a
+            // manifest; identical chunks are written only once.
+            let before = chunks.len();
+            let manifest = write_chunked_blob(&mut sink, &card_id_key, &mut chunks, &data)?;
+            let new_chunks = chunks.len() - before;
+            chunks_pushed += new_chunks;
+            chunks_reused += manifest.chunks.len().saturating_sub(new_chunks);
+            manifests.insert(id, manifest);
+        } else {
+            let loc = sink.append_record(RecordKind::Object(kind), &id, &data)?;
+            objects.insert(id, loc);
         }
-        let writer = current.as_mut().expect("writer exists");
-        let loc = writer.append(kind, &id, &data)?;
-        objects.insert(id, loc);
         objects_pushed += 1;
     }
-    if let Some(writer) = current.take() {
-        writer.finish()?;
-        segments_written += 1;
-    }
+    let summary = sink.finish()?;
     // All staged segments verified; promote them to their final names. The
     // guard stays armed until immediately before metadata publication.
     staging.promote()?;
@@ -1523,7 +1834,9 @@ fn push_repository_with_card(
         pull_requests: new_prs,
         next_pull_request_id: next_pr_id,
         objects,
-        next_segment,
+        chunks,
+        manifests,
+        next_segment: summary.next_segment,
         created_at: now_unix(),
     };
     let generation = card.commit_metadata(new_metadata)?;
@@ -1541,7 +1854,9 @@ fn push_repository_with_card(
     Ok(PushReport {
         generation,
         objects_pushed,
-        segments_written,
+        chunks_pushed,
+        chunks_reused,
+        segments_written: summary.segments_written,
         branches_updated,
         branches_deleted,
         tags_deleted,
@@ -1559,6 +1874,12 @@ pub struct CompactReport {
     pub objects_before: usize,
     pub objects_kept: usize,
     pub objects_removed: usize,
+    /// Content chunks before compaction.
+    pub chunks_before: usize,
+    /// Content chunks retained (referenced by kept manifests).
+    pub chunks_kept: usize,
+    /// Content chunks pruned with unreachable manifests.
+    pub chunks_removed: usize,
     pub segments_before: usize,
     pub segments_written: usize,
     pub segments_removed: usize,
@@ -1660,17 +1981,22 @@ pub fn compact_card_with_options(
         .context("card failed strict verification before compaction")?;
     let mut card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
     let previous_generation = card.metadata.generation;
+    // Segments referenced by direct objects or chunk records in the previous
+    // generation (kept when --keep-previous is used).
     let previous_segments: BTreeSet<u64> = card
         .metadata
         .objects
         .values()
+        .chain(card.metadata.chunks.values())
         .map(|loc| loc.segment)
         .collect();
-    let objects_before = card.metadata.objects.len();
+    // Logical object counts include chunked blobs (one manifest each).
+    let objects_before = card.metadata.objects.len() + card.metadata.manifests.len();
+    let chunks_before = card.metadata.chunks.len();
     let segments_before = count_segment_files(&card.repo_dir)?;
 
     let live = collect_live_objects(card_live_roots(&card.metadata), |id| {
-        if !card.metadata.objects.contains_key(id) {
+        if !card.metadata.has_object(id) {
             bail!("card references missing object {id}");
         }
         let (kind, actual, data) = card.read_object(id)?;
@@ -1680,9 +2006,9 @@ pub fn compact_card_with_options(
         Ok((kind, data))
     })?;
     // Tree entries record blobs without reading them; make sure every
-    // referenced blob also exists in the verified metadata object map.
+    // referenced blob also exists in the verified metadata object maps.
     for id in &live {
-        if !card.metadata.objects.contains_key(id) {
+        if !card.metadata.has_object(id) {
             bail!("card references missing object {id}");
         }
     }
@@ -1692,55 +2018,42 @@ pub fn compact_card_with_options(
     let (stale_removed, stale_next) = clean_stale_partials(&card.repo_dir)?;
     let start_segment =
         next_free_segment_id(&card.repo_dir, card.metadata.next_segment)?.max(stale_next);
-    let mut next_segment = start_segment;
-    // Same drop-order requirement as push: staging is declared before current
-    // so an open writer is closed before staged files are removed on error.
+    let card_id_key = id_key(&card.data_key);
+    // Same drop-order requirement as push: staging is declared before the
+    // sink so an open writer is closed before staged files are removed on
+    // error.
     let mut staging = PushStaging::new();
-    let mut current: Option<SegmentWriter> = None;
-    let mut segments_written = 0usize;
+    let mut sink = SegmentSink::new(
+        &card.repo_dir,
+        &card.data_key,
+        &card.metadata.repo_id,
+        &mut staging,
+        start_segment,
+    );
     let mut new_objects: BTreeMap<String, RemoteObjectLoc> = BTreeMap::new();
-    let mut live_segments: BTreeSet<u64> = BTreeSet::new();
+    let mut new_chunks: BTreeMap<String, RemoteObjectLoc> = BTreeMap::new();
+    let mut new_manifests: BTreeMap<String, BlobManifest> = BTreeMap::new();
 
     for id in &live {
         let (kind, actual, data) = card.read_object(id)?;
         if &actual != id {
             bail!("card object id mismatch for {id}");
         }
-        let need_new = match &current {
-            None => true,
-            Some(writer) => {
-                writer.bytes_written() > 0
-                    && writer.bytes_written() + 1 + SEGMENT_RECORD_PREFIX as u64 + data.len() as u64
-                        > MAX_SEGMENT_BYTES
-            }
-        };
-        if need_new {
-            if let Some(writer) = current.take() {
-                writer.finish()?;
-                segments_written += 1;
-            }
-            let segment_id = next_segment;
-            next_segment += 1;
-            let writer = SegmentWriter::create(
-                &card.repo_dir,
-                &card.data_key,
-                &card.metadata.repo_id,
-                segment_id,
-            )?;
-            staging.track(&writer.part_path, &writer.final_path);
-            live_segments.insert(segment_id);
-            current = Some(writer);
+        if kind == ObjectKind::Blob && data.len() >= CHUNK_SIZE {
+            // Keep chunk deduplication across compaction: chunk ids are
+            // content-addressed, so identical chunks are rewritten once.
+            let manifest = write_chunked_blob(&mut sink, &card_id_key, &mut new_chunks, &data)?;
+            new_manifests.insert(id.clone(), manifest);
+        } else {
+            let loc = sink.append_record(RecordKind::Object(kind), id, &data)?;
+            new_objects.insert(id.clone(), loc);
         }
-        let writer = current.as_mut().expect("writer exists");
-        let loc = writer.append(kind, id, &data)?;
-        new_objects.insert(id.clone(), loc);
     }
-    if let Some(writer) = current.take() {
-        writer.finish()?;
-        segments_written += 1;
-    }
+    let summary = sink.finish()?;
     staging.promote()?;
     staging.disarm();
+    let live_segments = summary.created_segments;
+    let chunks_kept = new_chunks.len();
 
     let new_metadata = CardMetadata {
         format: FORMAT.to_string(),
@@ -1754,7 +2067,9 @@ pub fn compact_card_with_options(
         pull_requests: card.metadata.pull_requests.clone(),
         next_pull_request_id: card.metadata.next_pull_request_id,
         objects: new_objects,
-        next_segment,
+        chunks: new_chunks,
+        manifests: new_manifests,
+        next_segment: summary.next_segment,
         created_at: now_unix(),
     };
     let generation = card.commit_metadata(new_metadata)?;
@@ -1777,8 +2092,11 @@ pub fn compact_card_with_options(
         objects_before,
         objects_kept,
         objects_removed,
+        chunks_before,
+        chunks_kept,
+        chunks_removed: chunks_before.saturating_sub(chunks_kept),
         segments_before,
-        segments_written,
+        segments_written: summary.segments_written,
         segments_removed,
         metadata_files_removed,
         stale_partials_removed: stale_removed + trailing_partials_removed,
@@ -1793,7 +2111,10 @@ pub fn compact_card_with_options(
 pub struct CardCheckReport {
     pub repository_id: String,
     pub generation: u64,
+    /// Direct objects plus chunked blob manifests verified.
     pub objects_checked: usize,
+    /// Content chunk records verified.
+    pub chunks_checked: usize,
     pub metadata_copies_checked: usize,
     pub superblock_copies_checked: usize,
     pub key_envelope_copies_checked: usize,
@@ -1857,6 +2178,7 @@ pub fn check_card(
     };
     metadata.validate(&repo_id)?;
 
+    let id_k = id_key(&unlocked.data_key);
     let mut objects_checked = 0usize;
     for (id, loc) in &metadata.objects {
         let (kind, actual_id, data) =
@@ -1864,10 +2186,35 @@ pub fn check_card(
         if &actual_id != id {
             bail!("object id mismatch for {id}");
         }
-        let computed = compute_object_id(&id_key(&unlocked.data_key), kind, &data);
+        let computed = compute_object_id(&id_k, kind, &data);
         if computed != *id {
             bail!("object hash mismatch for {id}");
         }
+        objects_checked += 1;
+    }
+    let mut chunks_checked = 0usize;
+    for (chunk_id, loc) in &metadata.chunks {
+        let (actual_id, _chunk) = read_chunk_record(
+            &store.repo_dir,
+            &unlocked.data_key,
+            &repo_id,
+            loc,
+            Some(chunk_id),
+        )?;
+        if &actual_id != chunk_id {
+            bail!("card chunk id mismatch for {chunk_id}");
+        }
+        chunks_checked += 1;
+    }
+    for (id, manifest) in &metadata.manifests {
+        read_manifest_blob(
+            &store.repo_dir,
+            &unlocked.data_key,
+            &repo_id,
+            &metadata,
+            id,
+            manifest,
+        )?;
         objects_checked += 1;
     }
 
@@ -1875,6 +2222,7 @@ pub fn check_card(
         repository_id: repo_id,
         generation: best_sb.generation,
         objects_checked,
+        chunks_checked,
         metadata_copies_checked,
         superblock_copies_checked: checked_superblocks,
         key_envelope_copies_checked: 2,
@@ -1980,12 +2328,40 @@ pub fn recover_card(
         if candidate.meta.generation != generation || generation == 0 {
             continue;
         }
-        // Verify every object referenced by this metadata generation.
+        // Verify every object, chunk and manifest referenced by this metadata
+        // generation.
         let mut ok = true;
         for (id, loc) in &candidate.meta.objects {
             if read_object_record(&store.repo_dir, &data_key, &repo_id, loc, Some(id)).is_err() {
                 ok = false;
                 break;
+            }
+        }
+        if ok {
+            for (chunk_id, loc) in &candidate.meta.chunks {
+                if read_chunk_record(&store.repo_dir, &data_key, &repo_id, loc, Some(chunk_id))
+                    .is_err()
+                {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            for (id, manifest) in &candidate.meta.manifests {
+                if read_manifest_blob(
+                    &store.repo_dir,
+                    &data_key,
+                    &repo_id,
+                    &candidate.meta,
+                    id,
+                    manifest,
+                )
+                .is_err()
+                {
+                    ok = false;
+                    break;
+                }
             }
         }
         if ok {
@@ -2058,4 +2434,33 @@ pub fn recover_card(
 pub fn canonical_card_path(card_path: &Path) -> Result<PathBuf> {
     let store = CardStore::open(card_path)?;
     Ok(fs::canonicalize(&store.repo_dir).unwrap_or(store.repo_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_card_metadata_defaults_chunk_fields() {
+        let legacy = serde_json::json!({
+            "format": FORMAT,
+            "kind": CARD_METADATA_KIND,
+            "repo_id": "repo-legacy",
+            "generation": 2,
+            "branches": {},
+            "tags": {},
+            "deleted_branches": {},
+            "deleted_tags": {},
+            "pull_requests": [],
+            "next_pull_request_id": 1,
+            "objects": {},
+            "next_segment": 1,
+            "created_at": 1
+        });
+        let meta: CardMetadata = serde_json::from_value(legacy).unwrap();
+        assert!(meta.chunks.is_empty());
+        assert!(meta.manifests.is_empty());
+        assert!(meta.all_object_ids().is_empty());
+        meta.validate("repo-legacy").unwrap();
+    }
 }

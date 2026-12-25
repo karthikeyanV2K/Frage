@@ -7,7 +7,7 @@ use frage::remote::{
     check_card, clone_repository, clone_repository_with_enrollment,
     clone_repository_with_recovery_code, compact_card, compact_card_with_options, pull_repository,
     pull_repository_with_options, push_repository, push_repository_with_options, recover_card,
-    CardRemote, SyncOptions,
+    CardRemote, SyncOptions, CHUNK_SIZE,
 };
 use frage::repository::{MergeOutcome, ObjectKind, PullRequestState, RebaseOutcome, Repository};
 use frage::store::CardStore;
@@ -62,6 +62,33 @@ fn write(root: &Path, rel: &str, content: &str) {
 
 fn read(root: &Path, rel: &str) -> String {
     fs::read_to_string(root.join(rel)).unwrap()
+}
+
+fn write_bytes(root: &Path, rel: &str, content: &[u8]) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(full, content).unwrap();
+}
+
+fn read_bytes(root: &Path, rel: &str) -> Vec<u8> {
+    fs::read(root.join(rel)).unwrap()
+}
+
+/// Build a deterministic large blob with distinct 64 KiB chunks and a short
+/// tail. `seed` changes every chunk so different blobs do not collide.
+fn large_blob(full_chunks: usize, tail: usize, seed: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(full_chunks * CHUNK_SIZE + tail);
+    for chunk in 0..full_chunks {
+        for i in 0..CHUNK_SIZE {
+            out.push(((i * 31 + chunk * 17 + seed * 53) % 251) as u8);
+        }
+    }
+    for i in 0..tail {
+        out.push(((i * 7 + seed * 11 + 91) % 251) as u8);
+    }
+    out
 }
 
 fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -2394,4 +2421,400 @@ fn device_enrollment_invite_claim_expiry_and_revoke() {
         .unwrap_err();
     assert!(format!("{err:#}").contains("not found"));
     assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now + 5).is_ok());
+}
+
+#[test]
+fn large_blobs_are_chunked_and_deduplicated_on_card() {
+    let card = TempDir::new("chunk-dedup");
+    let pc1 = TempDir::new("chunk-dedup-pc1");
+    let pc2 = TempDir::new("chunk-dedup-pc2");
+    let secret = totp::generate_secret();
+    let _card_repo = init_card(&card, &secret);
+    let now = now_unix();
+    let mut repo1 = clone_repository(&card.path, &pc1.path, PASSPHRASE, &code(&secret), now)
+        .unwrap()
+        .repository;
+
+    let big1 = large_blob(3, 777, 1);
+    write_bytes(&pc1.path, "big.bin", &big1);
+    repo1.add_paths(&["big.bin".to_string()]).unwrap();
+    repo1.commit("first large blob", "alice").unwrap();
+    let blob1 = repo1.state.index.get("big.bin").unwrap().blob.clone();
+    let push1 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push1.generation, 2);
+    assert_eq!(push1.chunks_pushed, 4);
+    assert_eq!(push1.chunks_reused, 0);
+    assert_eq!(push1.objects_pushed, 3);
+
+    let (manifest1, check1) = {
+        let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        assert!(view.metadata.manifests.contains_key(&blob1));
+        assert!(!view.metadata.objects.contains_key(&blob1));
+        assert_eq!(view.metadata.manifests.len(), 1);
+        let manifest = view.metadata.manifests.get(&blob1).unwrap().clone();
+        assert_eq!(manifest.length, big1.len() as u64);
+        assert_eq!(manifest.chunks.len(), 4);
+        assert_eq!(view.metadata.chunks.len(), 4);
+        drop(view);
+        let check = check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        (manifest, check)
+    };
+    assert_eq!(check1.objects_checked, push1.objects_pushed);
+    assert_eq!(check1.chunks_checked, 4);
+
+    // Modify only the second 64 KiB chunk. The new blob shares three chunks
+    // with the previous blob; only the modified chunk is uploaded.
+    let mut big2 = big1.clone();
+    for byte in &mut big2[CHUNK_SIZE..2 * CHUNK_SIZE] {
+        *byte = byte.wrapping_add(97);
+    }
+    write_bytes(&pc1.path, "big.bin", &big2);
+    repo1.add_paths(&["big.bin".to_string()]).unwrap();
+    repo1.commit("modify one chunk", "bob").unwrap();
+    let blob2 = repo1.state.index.get("big.bin").unwrap().blob.clone();
+    assert_ne!(blob1, blob2);
+    let push2 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push2.generation, 3);
+    assert_eq!(push2.chunks_pushed, 1);
+    assert_eq!(push2.chunks_reused, 3);
+    assert_eq!(push2.objects_pushed, 3);
+
+    let (manifest2, check2) = {
+        let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        assert_eq!(view.metadata.manifests.len(), 2);
+        assert_eq!(view.metadata.chunks.len(), 5);
+        let manifest2 = view.metadata.manifests.get(&blob2).unwrap().clone();
+        assert_eq!(manifest2.length, big2.len() as u64);
+        drop(view);
+        let check = check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        (manifest2, check)
+    };
+    assert_eq!(manifest2.chunks[0], manifest1.chunks[0]);
+    assert_ne!(manifest2.chunks[1], manifest1.chunks[1]);
+    assert_eq!(manifest2.chunks[2], manifest1.chunks[2]);
+    assert_eq!(manifest2.chunks[3], manifest1.chunks[3]);
+    assert_eq!(check2.chunks_checked, 5);
+    assert_eq!(check2.objects_checked, 6);
+
+    // A fresh clone reassembles both chunked blobs and verifies its local store.
+    let cloned = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(cloned.objects_fetched, check2.objects_checked);
+    assert_eq!(read_bytes(&pc2.path, "big.bin"), big2);
+    assert!(cloned.repository.has_object(&blob1));
+    assert!(cloned.repository.has_object(&blob2));
+    assert_eq!(cloned.repository.check_local().unwrap().objects_checked, 6);
+}
+
+#[test]
+fn tampered_chunk_is_rejected_and_recover_falls_back_to_previous_generation() {
+    let card = TempDir::new("chunk-tamper");
+    let pc1 = TempDir::new("chunk-tamper-pc1");
+    let pc2 = TempDir::new("chunk-tamper-pc2");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+    let now = now_unix();
+    let mut repo1 = clone_repository(&card.path, &pc1.path, PASSPHRASE, &code(&secret), now)
+        .unwrap()
+        .repository;
+
+    let big1 = large_blob(2, 123, 2);
+    write_bytes(&pc1.path, "big.bin", &big1);
+    repo1.add_paths(&["big.bin".to_string()]).unwrap();
+    repo1.commit("first blob", "alice").unwrap();
+    let push1 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push1.generation, 2);
+    assert_eq!(push1.chunks_pushed, 3);
+    let previous_chunks = {
+        let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        view.metadata.chunks.clone()
+    };
+    assert_eq!(previous_chunks.len(), 3);
+
+    // A completely different large blob adds three chunks only referenced by
+    // the newest generation.
+    let big2 = large_blob(2, 123, 9);
+    write_bytes(&pc1.path, "big.bin", &big2);
+    repo1.add_paths(&["big.bin".to_string()]).unwrap();
+    repo1.commit("second blob", "bob").unwrap();
+    let blob2 = repo1.state.index.get("big.bin").unwrap().blob.clone();
+    let push2 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push2.generation, 3);
+    assert_eq!(push2.chunks_pushed, 3);
+    assert_eq!(push2.chunks_reused, 0);
+
+    // Corrupt one chunk record referenced only by generation 3.
+    let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(view.metadata.chunks.len(), 6);
+    let unique_loc = view
+        .metadata
+        .chunks
+        .iter()
+        .find(|(id, _)| !previous_chunks.contains_key(*id))
+        .map(|(_, loc)| loc.clone())
+        .unwrap();
+    let segment_path = card_repo
+        .join("CONTENT_SEGMENTS")
+        .join(format!("{:08}.FRAGE", unique_loc.segment));
+    let mut segment = fs::read(&segment_path).unwrap();
+    let last = unique_loc.offset as usize + 4 + unique_loc.length as usize - 1;
+    segment[last] = if segment[last] == b'}' { b']' } else { b'}' };
+    fs::write(&segment_path, &segment).unwrap();
+    drop(view);
+
+    // The newest generation can no longer be read or verified, but its
+    // metadata and superblocks still point at it.
+    let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(view.metadata.generation, 3);
+    assert!(view.read_object(&blob2).is_err());
+    drop(view);
+    assert!(check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).is_err());
+
+    // Recover rejects generation 3 and falls back to generation 2 whose
+    // chunks were not touched.
+    let recovered = recover_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(recovered.generation, 2);
+    let check = check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(check.generation, 2);
+    assert_eq!(check.chunks_checked, previous_chunks.len());
+    let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(view.metadata.generation, 2);
+    assert_eq!(view.metadata.chunks.len(), previous_chunks.len());
+    assert_eq!(view.metadata.manifests.len(), 1);
+    drop(view);
+
+    let cloned = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(read_bytes(&pc2.path, "big.bin"), big1);
+    assert!(!cloned.repository.has_object(&blob2));
+}
+
+#[test]
+fn compaction_prunes_unreachable_manifests_and_keeps_shared_chunks() {
+    let card = TempDir::new("chunk-compact");
+    let pc1 = TempDir::new("chunk-compact-pc1");
+    let pc2 = TempDir::new("chunk-compact-pc2");
+    let secret = totp::generate_secret();
+    let _card_repo = init_card(&card, &secret);
+    let now = now_unix();
+    let mut repo1 = clone_repository(&card.path, &pc1.path, PASSPHRASE, &code(&secret), now)
+        .unwrap()
+        .repository;
+
+    let big1 = large_blob(3, 777, 3);
+    write_bytes(&pc1.path, "big.bin", &big1);
+    repo1.add_paths(&["big.bin".to_string()]).unwrap();
+    repo1.commit("main big", "alice").unwrap();
+    let blob1 = repo1.state.index.get("big.bin").unwrap().blob.clone();
+    let push1 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push1.generation, 2);
+    assert_eq!(push1.chunks_pushed, 4);
+
+    repo1.create_branch("scratch", None).unwrap();
+    repo1.switch_branch("scratch").unwrap();
+    let mut big2 = big1.clone();
+    for byte in &mut big2[CHUNK_SIZE..2 * CHUNK_SIZE] {
+        *byte = byte.wrapping_add(11);
+    }
+    write_bytes(&pc1.path, "big.bin", &big2);
+    repo1.add_paths(&["big.bin".to_string()]).unwrap();
+    let scratch_commit = repo1.commit("scratch big", "bob").unwrap();
+    let blob2 = repo1.state.index.get("big.bin").unwrap().blob.clone();
+    repo1.switch_branch("main").unwrap();
+    let push2 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push2.generation, 3);
+    assert_eq!(push2.chunks_pushed, 1);
+    assert_eq!(push2.chunks_reused, 3);
+    assert!(push2.branches_updated >= 1);
+
+    repo1.delete_branch("scratch").unwrap();
+    let push3 = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push3.generation, 4);
+    assert_eq!(push3.branches_deleted, 1);
+    assert_eq!(push3.objects_pushed, 0);
+    assert_eq!(push3.chunks_pushed, 0);
+
+    let before = {
+        let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+        assert_eq!(view.metadata.manifests.len(), 2);
+        assert_eq!(view.metadata.chunks.len(), 5);
+        assert!(view.metadata.manifests.contains_key(&blob1));
+        assert!(view.metadata.manifests.contains_key(&blob2));
+        assert!(view.metadata.objects.contains_key(&scratch_commit));
+        view.metadata.objects.len() + view.metadata.manifests.len()
+    };
+
+    let report = compact_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(report.generation, 5);
+    assert_eq!(report.objects_before, before);
+    assert_eq!(
+        report.objects_kept + report.objects_removed,
+        report.objects_before
+    );
+    assert!(report.objects_removed >= 3);
+    assert_eq!(report.chunks_before, 5);
+    assert_eq!(report.chunks_kept, 4);
+    assert_eq!(report.chunks_removed, 1);
+    assert!(report.segments_removed >= 1);
+
+    let view = CardRemote::open(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(view.metadata.manifests.len(), 1);
+    assert!(view.metadata.manifests.contains_key(&blob1));
+    assert!(!view.metadata.manifests.contains_key(&blob2));
+    assert_eq!(view.metadata.chunks.len(), 4);
+    assert!(!view.metadata.objects.contains_key(&scratch_commit));
+    drop(view);
+
+    let check = check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(check.generation, 5);
+    assert_eq!(check.chunks_checked, 4);
+    assert_eq!(check.objects_checked, report.objects_kept);
+
+    let cloned = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(read_bytes(&pc2.path, "big.bin"), big1);
+    assert_eq!(
+        cloned.repository.check_local().unwrap().objects_checked,
+        report.objects_kept
+    );
+}
+
+#[test]
+fn compact_keep_previous_retains_chunk_segments_for_recovery() {
+    let card = TempDir::new("chunk-keep-previous");
+    let pc1 = TempDir::new("chunk-keep-previous-pc1");
+    let pc2 = TempDir::new("chunk-keep-previous-pc2");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+    let now = now_unix();
+    let mut repo1 = clone_repository(&card.path, &pc1.path, PASSPHRASE, &code(&secret), now)
+        .unwrap()
+        .repository;
+    let big = large_blob(2, 321, 5);
+    write_bytes(&pc1.path, "big.bin", &big);
+    repo1.add_paths(&["big.bin".to_string()]).unwrap();
+    repo1.commit("big", "alice").unwrap();
+    let push = push_repository(
+        &mut repo1,
+        &card.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(push.generation, 2);
+    assert_eq!(push.chunks_pushed, 3);
+
+    let report =
+        compact_card_with_options(&card.path, PASSPHRASE, &code(&secret), now_unix(), true)
+            .unwrap();
+    assert_eq!(report.generation, 3);
+    assert_eq!(report.previous_generation_kept, Some(2));
+    assert_eq!(report.chunks_kept, 3);
+    assert_eq!(report.segments_removed, 0);
+    assert!(card_repo
+        .join("METADATA_LOG")
+        .join("00000002.FRAGE")
+        .is_file());
+    assert!(card_repo
+        .join("METADATA_LOG")
+        .join("00000003.FRAGE")
+        .is_file());
+
+    // Lose the new generation's metadata; recovery falls back to generation 2
+    // and its chunk records in the retained previous segment.
+    fs::remove_file(card_repo.join("METADATA_LOG").join("00000003.FRAGE")).unwrap();
+    fs::remove_file(card_repo.join("METADATA_MIRROR").join("00000003.FRAGE")).unwrap();
+    let recovered = recover_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(recovered.generation, 2);
+    let check = check_card(&card.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(check.generation, 2);
+    assert_eq!(check.chunks_checked, 3);
+
+    let cloned = clone_repository(
+        &card.path,
+        &pc2.path,
+        PASSPHRASE,
+        &code(&secret),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(read_bytes(&pc2.path, "big.bin"), big);
+    let blob = cloned
+        .repository
+        .state
+        .index
+        .get("big.bin")
+        .unwrap()
+        .blob
+        .clone();
+    assert!(cloned.repository.has_object(&blob));
+    assert_eq!(cloned.objects_fetched, check.objects_checked);
 }

@@ -86,7 +86,9 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Session tokens never written to card or in plaintext locally (unit test asserts raw token is not persisted)
 - [x] `.frage`/worktree excluded from its own scans (worktree walker skips `.frage`; status test confirms)
 - [x] Recovery/envelope tests: legacy envelope load, recovery-code wrap/unlock/rotation, device enrollment claim/expiry/one-time consumption/revoke, passphrase change/reset preserving recovery/device/TOTP material, card/local integration and clone with recovery/enrollment
-- [x] Documented limits: content 1x, metadata 2x, TOTP second factor, raw mode pending, no full key rotation, local/card envelopes separate, revocation cannot erase local copies, no independent audit
+- [x] Content chunk deduplication (fixed 64 KiB chunks for blobs >= 64 KiB, content-addressed chunk IDs, blob manifests, dedup on push/compaction, chunk-aware check/recover)
+- [x] Tamper/chunk recovery tests: tampered chunk rejected and `recover` falls back to previous generation; compaction prunes unreachable manifests and chunks shared by live blobs are kept
+- [x] Documented limits: content 1x, metadata 2x, fixed-size chunk boundaries, TOTP second factor, raw mode pending, no full key rotation, local/card envelopes separate, revocation cannot erase local copies, no independent audit
 
 ## 6. Raw mode
 
@@ -97,7 +99,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 
 - [x] Tests for crypto, TOTP, session, objects, trees, merge (unit tests for TOTP/session/web transport + integration tests for crypto/object/tree/merge paths)
 - [x] Integration tests for local workflow (including linear rebase), clone, push, pull, PR, recovery, divergence, corruption fallback and web UI
-- [x] `cargo test` passes (14 library unit tests + 7 foundation + 19 workflow + 3 web + 4 CLI end-to-end = 47 tests)
+- [x] `cargo test` passes (15 library unit tests + 7 foundation + 23 workflow + 3 web + 4 CLI end-to-end = 52 tests)
 - [x] `cargo clippy --all-targets` clean
 - [x] README updated with working command reference, storage/data model, security notes and limitations
 
@@ -111,5 +113,5 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Device enrollment (per-PC keys approved by existing device + admin TOTP)
 - [x] Recovery codes, passphrase change/reset
 - [ ] Full data-key rotation / re-encryption of existing card data
-- [ ] Content chunk deduplication
+- [x] Content chunk deduplication (64 KiB fixed chunks, manifests, chunk-aware sync/check/recover/compaction)
 - [ ] Interactive merge/rebase conflict resolution (`--continue`/`--abort`)

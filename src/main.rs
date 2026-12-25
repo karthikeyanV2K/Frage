@@ -1013,6 +1013,7 @@ fn print_card_check(report: &CardCheckReport) {
         report.metadata_copies_checked
     );
     println!("  Objects checked:        {}", report.objects_checked);
+    println!("  Chunks checked:         {}", report.chunks_checked);
 }
 
 fn cmd_recover(path: PathBuf) -> Result<()> {
@@ -1066,6 +1067,9 @@ fn cmd_compact(
     println!("  Objects before:         {}", report.objects_before);
     println!("  Objects kept:           {}", report.objects_kept);
     println!("  Objects removed:        {}", report.objects_removed);
+    println!("  Chunks before:          {}", report.chunks_before);
+    println!("  Chunks kept:            {}", report.chunks_kept);
+    println!("  Chunks removed:         {}", report.chunks_removed);
     println!("  Segments before:        {}", report.segments_before);
     println!("  Segments written:       {}", report.segments_written);
     println!("  Old segments removed:   {}", report.segments_removed);
@@ -1391,6 +1395,8 @@ fn cmd_push(
     println!("Pushed to {name}.");
     println!("  New generation:       {}", report.generation);
     println!("  Objects pushed:       {}", report.objects_pushed);
+    println!("  Chunks pushed:        {}", report.chunks_pushed);
+    println!("  Chunks reused:        {}", report.chunks_reused);
     println!("  Segments written:     {}", report.segments_written);
     println!("  Branches updated:     {}", report.branches_updated);
     println!("  Branches deleted:     {}", report.branches_deleted);
@@ -1472,6 +1478,8 @@ fn cmd_sync(
     println!("Pushed to {name}.");
     println!("  New generation:       {}", push_report.generation);
     println!("  Objects pushed:       {}", push_report.objects_pushed);
+    println!("  Chunks pushed:        {}", push_report.chunks_pushed);
+    println!("  Chunks reused:        {}", push_report.chunks_reused);
     println!("  Segments written:     {}", push_report.segments_written);
     println!("  Branches updated:     {}", push_report.branches_updated);
     println!("  Branches deleted:     {}", push_report.branches_deleted);
