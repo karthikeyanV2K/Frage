@@ -92,14 +92,14 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 
 ## 6. Raw mode
 
-- [ ] Raw-mode backend implemented and safely tested
-- [x] Raw-mode command refuses cleanly in this milestone rather than risking a device
+- [x] Raw-mode backend implemented and safely tested (single-image container: validated extraction to private temp dir, atomic image replace on successful mutation, rejects directories/devices/existing targets, round-trip + full sync/compact/recover tests)
+- [x] Raw-mode refuses unsafe targets cleanly rather than risking a mounted directory or device
 
 ## 7. Verification
 
 - [x] Tests for crypto, TOTP, session, objects, trees, merge (unit tests for TOTP/session/web transport + integration tests for crypto/object/tree/merge paths)
 - [x] Integration tests for local workflow (including linear rebase), clone, push, pull, PR, recovery, divergence, corruption fallback and web UI
-- [x] `cargo test` passes (15 library unit tests + 7 foundation + 23 workflow + 3 web + 4 CLI end-to-end = 52 tests)
+- [x] `cargo test` passes (19 library unit tests + 7 foundation + 25 workflow + 3 web + 4 CLI end-to-end = 58 tests)
 - [x] `cargo clippy --all-targets` clean
 - [x] README updated with working command reference, storage/data model, security notes and limitations
 
@@ -109,7 +109,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Web file editing / commit / push actions
 - [x] Local object-store compaction
 - [x] Card compaction keeping previous generation for recovery fallback
-- [ ] Raw-device storage backend with explicit destructive safeguards
+- [x] Raw-mode storage backend as a single container image file with explicit safety refusals (physical block-device access remains deferred)
 - [x] Device enrollment (per-PC keys approved by existing device + admin TOTP)
 - [x] Recovery codes, passphrase change/reset
 - [ ] Full data-key rotation / re-encryption of existing card data

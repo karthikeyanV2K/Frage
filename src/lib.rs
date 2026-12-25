@@ -12,6 +12,7 @@
 pub mod crypto;
 pub mod envelope;
 pub mod pull_request;
+pub mod raw;
 pub mod remote;
 pub mod repository;
 pub mod session;

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{open_bytes, seal_bytes, subkey, Sealed, KEY_LEN};
 use crate::envelope::{KeyEnvelope, KEY_FILE_A, KEY_FILE_B};
+use crate::raw::RawImage;
 use crate::repository::{
     Commit, ObjectKind, PullRequest, RefTombstone, RepoState, Repository, Tree,
 };
@@ -333,6 +335,9 @@ pub struct CardRemote {
     pub superblock: SuperblockPayload,
     pub superblock_slot: Slot,
     pub metadata: CardMetadata,
+    /// When this card is a raw image, keeps the extracted working tree alive
+    /// and exports committed mutations back to the image.
+    raw: Option<Arc<RawImage>>,
 }
 
 impl CardRemote {
@@ -344,6 +349,7 @@ impl CardRemote {
         unix_seconds: u64,
     ) -> Result<Self> {
         let store = CardStore::open(card_path)?;
+        let raw = store.raw.clone();
         let unlocked = store.unlock(passphrase, totp_code, unix_seconds)?;
         let data_key = unlocked.data_key;
         let repo_id = store.envelope.repo_id.clone();
@@ -388,6 +394,7 @@ impl CardRemote {
             superblock: unlocked.superblock,
             superblock_slot: unlocked.superblock_slot,
             metadata,
+            raw,
         })
     }
 
@@ -400,6 +407,7 @@ impl CardRemote {
         expected_repo_id: &str,
     ) -> Result<Self> {
         let store = CardStore::open(card_path)?;
+        let raw = store.raw.clone();
         let repo_id = store.envelope.repo_id.clone();
         if repo_id != expected_repo_id {
             bail!("card belongs to a different repository");
@@ -447,7 +455,24 @@ impl CardRemote {
             superblock,
             superblock_slot,
             metadata,
+            raw,
         })
+    }
+
+    /// Path that identifies this card across commands: the raw image file in
+    /// raw mode, otherwise the repository directory.
+    pub fn card_identity_path(&self) -> &Path {
+        self.raw
+            .as_ref()
+            .map(|raw| raw.image_path())
+            .unwrap_or(&self.repo_dir)
+    }
+
+    fn persist_raw(&self) -> Result<()> {
+        if let Some(raw) = &self.raw {
+            raw.export()?;
+        }
+        Ok(())
     }
 
     /// Read and verify one object from its segment location(s). Large blobs
@@ -536,6 +561,7 @@ impl CardRemote {
         if best.generation != new_generation {
             bail!("superblock verification returned an older generation");
         }
+        self.persist_raw()?;
         self.superblock = best;
         self.superblock_slot = slot;
         self.metadata = meta;
@@ -1252,13 +1278,14 @@ fn clone_from_card(card: CardRemote, destination: &Path) -> Result<CloneReport> 
     } else {
         "main".to_string()
     };
-    let mut remote_path = card.repo_dir.to_string_lossy().to_string();
+    let identity = card.card_identity_path();
+    let mut remote_path = identity.to_string_lossy().to_string();
     if !remote_path.is_empty() {
-        remote_path = fs::canonicalize(&card.repo_dir)
+        remote_path = fs::canonicalize(identity)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or(remote_path);
     }
-    let generation_key = card_generation_key(&card.repo_dir);
+    let generation_key = card_generation_key(identity);
     let mut remote_generations = BTreeMap::new();
     remote_generations.insert(generation_key, card.metadata.generation);
     let mut state = RepoState {
@@ -1343,7 +1370,7 @@ pub fn pull_repository_with_options(
     if card.metadata.repo_id != repo.state.repo_id {
         bail!("card belongs to a different repository");
     }
-    let generation_key = card_generation_key(&card.repo_dir);
+    let generation_key = card_generation_key(card.card_identity_path());
     check_card_generation(repo, &card, &generation_key, options)?;
 
     // Fetch missing objects first. Unreferenced local files are harmless if a
@@ -1595,7 +1622,7 @@ fn push_repository_with_card(
     if card.metadata.repo_id != repo.state.repo_id {
         bail!("card belongs to a different repository");
     }
-    let generation_key = card_generation_key(&card.repo_dir);
+    let generation_key = card_generation_key(card.card_identity_path());
     check_card_generation(repo, &card, &generation_key, options)?;
 
     // Validate branches and pending branch deletions before writing anything.
@@ -2086,6 +2113,7 @@ pub fn compact_card_with_options(
 
     let (metadata_files_removed, segments_removed, trailing_partials_removed) =
         cleanup_compacted_card(&card.repo_dir, &kept_metadata_generations, &kept_segments)?;
+    card.persist_raw()?;
 
     Ok(CompactReport {
         generation,
@@ -2418,6 +2446,7 @@ pub fn recover_card(
     if best.generation != generation {
         bail!("superblock repair verification failed");
     }
+    store.persist()?;
 
     Ok(RecoverReport {
         generation,
@@ -2432,6 +2461,9 @@ pub fn recover_card(
 /// A helper for callers that want to know which card repo path a remote alias
 /// resolves to. Kept public for the CLI.
 pub fn canonical_card_path(card_path: &Path) -> Result<PathBuf> {
+    if card_path.is_file() {
+        return Ok(fs::canonicalize(card_path).unwrap_or_else(|_| card_path.to_path_buf()));
+    }
     let store = CardStore::open(card_path)?;
     Ok(fs::canonicalize(&store.repo_dir).unwrap_or(store.repo_dir))
 }

@@ -2818,3 +2818,115 @@ fn compact_keep_previous_retains_chunk_segments_for_recovery() {
     assert!(cloned.repository.has_object(&blob));
     assert_eq!(cloned.objects_fetched, check.objects_checked);
 }
+
+#[test]
+fn raw_image_card_full_sync_compact_and_recover() {
+    let dir = TempDir::new("raw-card");
+    let pc1 = TempDir::new("raw-pc1");
+    let pc2 = TempDir::new("raw-pc2");
+    let secret = totp::generate_secret();
+    let image = dir.path.join("card.FRAGE.img");
+
+    let store =
+        CardStore::initialize_raw(&image, PASSPHRASE, &secret[..], KdfConfig::for_tests()).unwrap();
+    assert!(store.is_raw());
+    assert_eq!(store.raw_image_path(), Some(image.as_path()));
+    assert!(image.is_file());
+    assert!(!dir.path.join("FRAGE").exists());
+    drop(store);
+
+    // The raw image path is the card identity used by clones.
+    let now = now_unix();
+    let mut repo1 = clone_repository(&image, &pc1.path, PASSPHRASE, &code(&secret), now)
+        .unwrap()
+        .repository;
+    let saved_remote = repo1.state.remotes.get("sd").unwrap().clone();
+    assert_eq!(
+        PathBuf::from(&saved_remote),
+        fs::canonicalize(&image).unwrap()
+    );
+
+    let big = large_blob(2, 555, 41);
+    write_bytes(&pc1.path, "big.bin", &big);
+    write(&pc1.path, "notes.txt", "raw card\n");
+    repo1
+        .add_paths(&["big.bin".to_string(), "notes.txt".to_string()])
+        .unwrap();
+    repo1.commit("raw card initial", "alice").unwrap();
+    let push1 =
+        push_repository(&mut repo1, &image, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(push1.generation, 2);
+    assert_eq!(push1.chunks_pushed, 3);
+
+    let check = check_card(&image, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(check.generation, 2);
+    assert_eq!(check.objects_checked, push1.objects_pushed);
+    assert_eq!(check.chunks_checked, 3);
+
+    let mut repo2 = clone_repository(&image, &pc2.path, PASSPHRASE, &code(&secret), now_unix())
+        .unwrap()
+        .repository;
+    assert_eq!(read_bytes(&pc2.path, "big.bin"), big);
+    assert_eq!(read(&pc2.path, "notes.txt"), "raw card\n");
+
+    write(&pc2.path, "notes.txt", "from pc2\n");
+    repo2.add_paths(&["notes.txt".to_string()]).unwrap();
+    repo2.commit("raw pc2 edit", "bob").unwrap();
+    let push2 =
+        push_repository(&mut repo2, &image, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(push2.generation, 3);
+    assert_eq!(push2.chunks_pushed, 0);
+
+    let pull = pull_repository(&mut repo1, &image, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(pull.generation, 3);
+    assert_eq!(read(&pc1.path, "notes.txt"), "from pc2\n");
+
+    // Compaction and recovery mutations are persisted back into the image.
+    let compact =
+        compact_card_with_options(&image, PASSPHRASE, &code(&secret), now_unix(), true).unwrap();
+    assert_eq!(compact.generation, 4);
+    assert_eq!(compact.chunks_kept, 3);
+    let check = check_card(&image, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(check.generation, 4);
+    assert_eq!(check.chunks_checked, 3);
+    let recovered = recover_card(&image, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(recovered.generation, 4);
+    let check = check_card(&image, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(check.generation, 4);
+
+    // A separate cloned PC still sees the latest raw image state.
+    let pc3 = TempDir::new("raw-pc3");
+    clone_repository(&image, &pc3.path, PASSPHRASE, &code(&secret), now_unix()).unwrap();
+    assert_eq!(read(&pc3.path, "notes.txt"), "from pc2\n");
+    assert_eq!(read_bytes(&pc3.path, "big.bin"), big);
+}
+
+#[test]
+fn raw_image_initialization_rejects_unsafe_targets() {
+    let dir = TempDir::new("raw-unsafe");
+    let secret = totp::generate_secret();
+    // A mounted directory cannot be overwritten as a raw image.
+    let err = CardStore::initialize_raw(&dir.path, PASSPHRASE, &secret[..], KdfConfig::for_tests())
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("directory"));
+    // Existing files are not overwritten.
+    let existing = dir.path.join("existing.img");
+    fs::write(&existing, b"keep me").unwrap();
+    assert!(
+        CardStore::initialize_raw(&existing, PASSPHRASE, &secret[..], KdfConfig::for_tests())
+            .is_err()
+    );
+    assert_eq!(fs::read(&existing).unwrap(), b"keep me");
+    // Device namespaces are refused before any I/O.
+    #[cfg(windows)]
+    {
+        assert!(CardStore::initialize_raw(
+            Path::new(r"\\.\PhysicalDrive0"),
+            PASSPHRASE,
+            &secret[..],
+            KdfConfig::for_tests()
+        )
+        .is_err());
+    }
+}

@@ -2,7 +2,7 @@
 
 Frage is a local, encrypted, GitHub-style repository designed around a removable SD card or USB drive as the central remote, while the working repository and working tree stay on the PC/laptop SSD.
 
-> **Status: v0.1 file-mode implementation.** The main local repository workflow (including linear rebase), card sync (with rollback detection, branch/tag deletion propagation, staged segment publication and `--force` reconciliation), content chunk deduplication, card and local compaction, pull requests, corruption checks/recovery, recovery codes, passphrase change/reset, per-device enrollment/revocation and a local web interface with file editing, commits and card push are implemented and tested. The on-card format is still early and has not had an independent security audit. Raw-device storage, full data-key rotation and interactive conflict resolution are not implemented yet. See [Limitations](#limitations).
+> **Status: v0.1 file and raw-image mode implementation.** The main local repository workflow (including linear rebase), card sync (with rollback detection, branch/tag deletion propagation, staged segment publication and `--force` reconciliation), content chunk deduplication, card and local compaction, pull requests, corruption checks/recovery, recovery codes, passphrase change/reset, per-device enrollment/revocation, raw-image card storage and a local web interface with file editing, commits and card push are implemented and tested. The on-card format is still early and has not had an independent security audit. Physical raw block-device access, full data-key rotation and interactive conflict resolution are not implemented yet. See [Limitations](#limitations).
 
 ## What works
 
@@ -12,7 +12,8 @@ Frage is a local, encrypted, GitHub-style repository designed around a removable
   - Plaintext working tree on the PC.
   - Status, staging (files, directories, deletions), commits, history, show, diffs, branches, switching, tags, restore, file-level three-way merge and linear branch rebase.
 - **Card remote**
-  - File-mode repository at `<card>/FRAGE/` using full-word layout names.
+  - File-mode repository at `<card>/FRAGE/` using full-word layout names, or raw-image mode storing the same encrypted card tree inside one container image file.
+  - Raw-image card mode (`frage format card.FRAGE.img --mode raw`): commands extract the image to a private temporary directory and atomically replace the image only after a successful validated mutation; directories, existing files and device-looking paths are refused.
   - Content chunk deduplication: blobs of 64 KiB or larger are split into fixed 64 KiB chunks stored once by content-addressed chunk ID, with a blob manifest mapping each blob to its ordered chunk list.
   - Clone, push, pull and sync with read-back verification before publishing new metadata/superblocks.
   - New content segments are staged as `.FRAGE.part` and removed on a failed push; stale partials from an interrupted push are cleaned up by the next successful validation.
@@ -131,7 +132,7 @@ Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_NEW_P
 | Command | Purpose |
 |---|---|
 | `frage version` | Print version |
-| `frage format <path> --mode file` | Initialize an encrypted card repository at `<path>/FRAGE` |
+| `frage format <path> --mode file|raw` | Initialize an encrypted card repository at `<path>/FRAGE` (file mode) or as a single raw image file at `<path>` (raw mode) |
 | `frage init <path>` | Initialize a local PC repository at `<path>` |
 | `frage clone <card> <destination> [--recovery-code <code>] [--enroll <invite>]` | Clone card repository into a local PC repository and configure remote `sd`; optionally clone with a recovery code or claim a device enrollment invite |
 | `frage unlock <path>` | Unlock a card and create a local PC session |
@@ -209,6 +210,7 @@ Card repository (file mode):
 - Metadata is written **twice** (log + mirror) and each superblock slot points at the current generation.
 - Content is stored **once** per object or content chunk in encrypted segment records; segments are append-only and roll to a new file before exceeding 512 MiB. Segments are written to `<id>.FRAGE.part`, read-back verified, then renamed to `<id>.FRAGE` before metadata publication.
 - **Chunk deduplication:** blobs of at least 64 KiB (`CHUNK_SIZE`) are split into fixed 64 KiB chunks (the final chunk may be shorter). Each chunk has a keyed BLAKE3 content ID and is stored once per card; a blob manifest records the ordered chunk IDs and total length. Identical chunks shared between pushes or blobs are uploaded once (`Chunks pushed` / `Chunks reused` in push output). Small blobs, commits, trees and tags remain direct objects. Manifest lengths, chunk references, chunk IDs, reconstructed blob IDs and unreferenced chunks are all validated by open/check/recover; recovery verifies chunks and reconstructed manifests before accepting a generation. Compaction rewrites only manifest-referenced chunks and prunes chunks belonging to unreachable manifests.
+- **Raw-image mode:** `--mode raw` stores the exact same encrypted repository tree (`ENCRYPTION_KEY_*.FRAGE`, superblocks, metadata copies and content segments) inside one container file. Opening the image validates its header/end markers and entry paths, extracts it to a private temporary directory, and runs the normal card code. Mutating commands export the updated tree to a sibling temporary image, sync it, and rename it over the original; a failed command never publishes partial changes. Raw mode refuses directories and device namespaces (`\\.\`, `\\?\GLOBALROOT`, `/dev/`) and never overwrites an existing path during `format`. Per-file AEAD/object verification still applies after extraction. There is no OS-level lock, so do not run two mutating commands on the same raw image concurrently. The image is a whole-file container, not direct block-device storage.
 - The card is passive storage: no daemon, working tree or session token ever lives there.
 
 ## Data model and sync semantics
@@ -278,7 +280,7 @@ Passphrase ──Argon2id──► key-encryption key ──► unwrap data key
 
 ## Limitations
 
-- **Raw mode** (`--mode raw`) is not implemented and refuses cleanly; only file mode on a mounted card/USB filesystem works.
+- **Raw mode is a single-image container, not raw block-device I/O:** `--mode raw` works on a regular image file; physical block devices and mounted directories are refused. Opening requires temporary free space roughly the size of the card tree, each successful mutation rewrites the image atomically, and corrupted image framing (bad magic/truncation/unsafe paths) prevents opening because individual files cannot be extracted for recovery. There is no inter-process lock on the image.
 - **Compaction retains limited recovery history:** without `--keep-previous`, `frage compact` leaves only the compacted metadata generation, so `recover` cannot roll back to pre-compaction generations; with `--keep-previous`, only the immediately previous generation is retained. The card generation baseline still applies after compaction.
 - **`rebase` is linear-only and atomic:** merge commits in the replayed range are rejected, conflicts abort without changing refs or files, and there is no interactive conflict-marker resolver or `--continue`/`--abort`. Rebase preserves commit author, message and timestamp but rewrites commit IDs. After rebasing a branch that was already pushed, `push --force` is required to overwrite the card branch.
 - **Force sync is branch-tip replacement, not history merging:** `push --force` overwrites the card branch with the local tip and `pull --force` resets local branches to the card tip, discarding the replaced branch's unshared commits. Tags never move, and forced pull still refuses dirty worktrees and deleting the checked-out branch.
@@ -299,13 +301,14 @@ cargo clippy --all-targets
 cargo run -- version
 ```
 
-Current test suite (52 tests) covers:
+Current test suite (58 tests) covers:
 
 - Foundation: key envelopes (including one-corrupt-copy fallback and tamper rejection), superblocks (including one-corrupt-copy fallback), TOTP window, local session isolation, refusal to initialize over an existing repository.
 - Local workflow: init, add/status/commit, log/show/diff/restore, branch/switch, fast-forward and three-way merge, conflict rejection, linear rebase onto updated upstream (commit metadata/parent rewrites, combined tree, up-to-date/fast-forward cases, dirty/conflict/merge-commit guards), tags, PR comments/reviews/merge/close, local check, encrypted local state and tampered-state rejection.
 - Card sync: empty clone, commit/branch/tag/PR push, strict card check, second-PC clone, push/pull fast-forward, PR revision sync, divergent push/pull rejection without card mutation, concurrent PR edit rejection, rollback rejection and `--accept-rollback` reset, branch/tag deletion propagation and recreation, deletion conflict rejection/resolution by pull, `.part` segment staging and cleanup, and `--force` push/pull reconciliation of divergent branches and conflicting pending branch deletions (with tombstone recording and card still strict-check clean).
 - Compaction: strict refusal on a damaged card without modifying it (including stale partials), live-object reachability pruning (deleted branch objects dropped, merged PR merge commits kept), tombstone/PR preservation, old metadata/segment removal, stale partial cleanup and id avoidance, fresh-clone verification, pull/push after compaction without re-uploading stale local objects, repeated compaction, `--keep-previous` retaining the prior generation/segments for recovery fallback, chunk manifest pruning/shared-chunk retention and retained chunk-segment recovery, and local `--local` compaction removing unreachable objects while preserving staged blobs and local check/state validity.
 - Chunk deduplication: large blobs split into 64 KiB content-addressed chunks plus manifest, partial chunk reuse when one chunk changes, deduplicated push counts, check/recover verification of chunks and manifests, tampered-chunk rejection with fallback to the previous generation, legacy metadata defaulting to empty chunk fields, and compaction pruning unreachable manifests while retaining shared chunks.
+- Raw-image card: container round-trip of files/directories, corrupt/truncated/non-image rejection, unsafe entry-path rejection, refusal to format over directories/existing files/device paths, and a full raw-image workflow covering clone, chunked push, check, second-PC clone, pull, compact, recover and fresh clone persistence.
 - Recovery: legacy envelope deserialization, corrupt newest metadata fallback, single corrupt metadata mirror repair, single corrupt superblock repair, single corrupt key-envelope repair, tampered segment detection; local and card recovery-code generation/rotation/TOTP reveal/passphrase reset, passphrase change preserving slots, device invite/claim/one-time consumption/expiry/device unlock/revocation, and clone with recovery code or enrollment.
 - Web: session login/cookie auth, overview/commits/commit diff/tree/blob/branches/tags/PR pages, HTML escaping, CSRF rejection, PR comment/review/merge actions, read-only mode rejection, logout revocation, and `--allow-write` file creation/edit/delete staging, path-traversal/`.frage` rejection, commit and key-based push to a card.
 - CLI end-to-end: spawns the built `frage` binary for `serve --port 0` (one-time login URL, HTTP login, overview, commits, tree/blob and unauthenticated rejection), for `compact <card>` (verifies output and resulting card generation), for `rebase main` (verifies output, rewritten branch tip and clean materialized worktree) and for the recovery/device/passphrase flow (generate/unlock/totp, recovery clone, invite + enrollment clone, list, passphrase change/reset and device revoke). On Windows the `serve` spawn can be slow and the CLI recovery flow uses production Argon2id (around 50 seconds on some machines); the other tests complete in a few seconds.

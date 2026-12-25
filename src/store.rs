@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use zeroize::Zeroizing;
 
 use crate::crypto::{KdfConfig, KEY_LEN};
 use crate::envelope::KeyEnvelope;
+use crate::raw::RawImage;
 use crate::superblock::{self, Slot, SuperblockPayload};
 use crate::util::{ensure_repo_dir, now_unix, random_hex, resolve_repo_dir, write_file_durable};
 
@@ -20,11 +22,14 @@ pub type ClaimedDevice = (
     crate::envelope::DeviceSlot,
 );
 
-/// A file-mode Frage card repository.
+/// A Frage card repository. In file mode `repo_dir` is the on-card `FRAGE/`
+/// directory; in raw-image mode it is a temporary extracted working tree and
+/// `raw` binds it back to the single image file.
 #[derive(Clone, Debug)]
 pub struct CardStore {
     pub repo_dir: PathBuf,
     pub envelope: KeyEnvelope,
+    pub(crate) raw: Option<Arc<RawImage>>,
 }
 
 /// A card store plus the decrypted in-memory data key and current superblock.
@@ -59,7 +64,41 @@ impl CardStore {
                 );
             }
         }
-        std::fs::create_dir_all(&repo_dir)
+        let envelope = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
+        Ok(Self {
+            repo_dir,
+            envelope,
+            raw: None,
+        })
+    }
+
+    /// Initialize a new raw-image card repository: all card files are stored
+    /// inside the single image file at `image_path`, which is published
+    /// atomically only after the repository has been initialized and verified.
+    pub fn initialize_raw(
+        image_path: &Path,
+        passphrase: &str,
+        totp_secret: &[u8],
+        kdf: KdfConfig,
+    ) -> Result<Self> {
+        let raw = RawImage::create_staging(image_path)?;
+        let repo_dir = raw.work_dir().to_path_buf();
+        let envelope = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
+        raw.export()?;
+        Ok(Self {
+            repo_dir,
+            envelope,
+            raw: Some(raw),
+        })
+    }
+
+    fn initialize_files(
+        repo_dir: &Path,
+        passphrase: &str,
+        totp_secret: &[u8],
+        kdf: KdfConfig,
+    ) -> Result<KeyEnvelope> {
+        std::fs::create_dir_all(repo_dir)
             .with_context(|| format!("creating {}", repo_dir.display()))?;
 
         for directory in [METADATA_LOG_DIR, METADATA_MIRROR_DIR, CONTENT_SEGMENTS_DIR] {
@@ -80,20 +119,52 @@ impl CardStore {
             &[],
         )?;
 
-        envelope.write_copies(&repo_dir)?;
+        envelope.write_copies(repo_dir)?;
 
         let superblock = SuperblockPayload::initial(&repo_id, created_at);
-        superblock::write_slot(&repo_dir, Slot::A, &dek, &superblock)?;
-        superblock::write_slot(&repo_dir, Slot::B, &dek, &superblock)?;
-
-        Ok(Self { repo_dir, envelope })
+        superblock::write_slot(repo_dir, Slot::A, &dek, &superblock)?;
+        superblock::write_slot(repo_dir, Slot::B, &dek, &superblock)?;
+        Ok(envelope)
     }
 
-    /// Open an existing file-mode card repository. Does not unlock it.
+    /// Open an existing file-mode card repository or raw-image card. Does not
+    /// unlock it.
     pub fn open(card_path: &Path) -> Result<Self> {
+        if card_path.is_file() {
+            let raw = RawImage::open_existing(card_path)?;
+            let repo_dir = raw.work_dir().to_path_buf();
+            let envelope = KeyEnvelope::load(&repo_dir)?;
+            return Ok(Self {
+                repo_dir,
+                envelope,
+                raw: Some(raw),
+            });
+        }
         let repo_dir = resolve_repo_dir(card_path)?;
         let envelope = KeyEnvelope::load(&repo_dir)?;
-        Ok(Self { repo_dir, envelope })
+        Ok(Self {
+            repo_dir,
+            envelope,
+            raw: None,
+        })
+    }
+
+    /// Whether this card was opened in raw-image mode.
+    pub fn is_raw(&self) -> bool {
+        self.raw.is_some()
+    }
+
+    /// The raw image file path, when this is a raw-image card.
+    pub fn raw_image_path(&self) -> Option<&Path> {
+        self.raw.as_ref().map(|raw| raw.image_path())
+    }
+
+    /// Publish pending working-tree mutations to the raw image, if any.
+    pub(crate) fn persist(&self) -> Result<()> {
+        if let Some(raw) = &self.raw {
+            raw.export()?;
+        }
+        Ok(())
     }
 
     /// Verify passphrase + TOTP and decrypt the data key and best superblock.
@@ -143,6 +214,7 @@ impl CardStore {
         if reloaded != envelope {
             bail!("key envelope read-back verification failed");
         }
+        self.persist()?;
         self.envelope = envelope;
         Ok(())
     }

@@ -608,29 +608,43 @@ fn cmd_init(path: PathBuf) -> Result<()> {
 }
 
 fn cmd_format(path: PathBuf, mode: &str) -> Result<()> {
-    if mode != "file" {
-        bail!("storage mode '{mode}' is not implemented yet; this milestone supports --mode file");
+    if mode != "file" && mode != "raw" {
+        bail!("unsupported storage mode '{mode}' (expected 'file' or 'raw')");
     }
     let passphrase = read_new_passphrase()?;
     let secret = totp::generate_secret();
-    let repo_dir = if path.file_name().and_then(|name| name.to_str()) == Some(REPO_DIR_NAME) {
-        path.clone()
-    } else {
-        path.join(REPO_DIR_NAME)
-    };
     println!();
     println!("Frage first-time TOTP enrollment");
-    println!("Repository directory: {}", repo_dir.display());
+    if mode == "file" {
+        let repo_dir = if path.file_name().and_then(|name| name.to_str()) == Some(REPO_DIR_NAME) {
+            path.clone()
+        } else {
+            path.join(REPO_DIR_NAME)
+        };
+        println!("Repository directory: {}", repo_dir.display());
+    } else {
+        println!("Raw image file: {}", path.display());
+    }
     print_totp_enrollment(&secret[..])?;
     let code = confirm_totp(
         &secret[..],
         "Enter the current 6-digit TOTP code to confirm enrollment: ",
     )?;
-    let store = CardStore::initialize(&path, &passphrase, &secret[..], KdfConfig::generate())?;
+    let store = if mode == "file" {
+        CardStore::initialize(&path, &passphrase, &secret[..], KdfConfig::generate())?
+    } else {
+        CardStore::initialize_raw(&path, &passphrase, &secret[..], KdfConfig::generate())?
+    };
     let unlocked = store.unlock(&passphrase, &code, now_unix())?;
     println!("Initialized Frage card repository.");
     println!("  Repository ID: {}", store.envelope.repo_id);
-    println!("  Directory:     {}", store.repo_dir.display());
+    if let Some(image) = store.raw_image_path() {
+        println!("  Image file:    {}", image.display());
+        println!("  Storage mode:  raw image");
+    } else {
+        println!("  Directory:     {}", store.repo_dir.display());
+        println!("  Storage mode:  file");
+    }
     println!("  Generation:    {}", unlocked.superblock.generation);
     println!();
     println!(
