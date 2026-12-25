@@ -7,7 +7,7 @@ use frage::remote::{
     check_card, clone_repository, clone_repository_with_enrollment,
     clone_repository_with_recovery_code, compact_card, compact_card_with_options, pull_repository,
     pull_repository_with_options, push_repository, push_repository_with_options, recover_card,
-    CardRemote, SyncOptions, CHUNK_SIZE,
+    rotate_card_key, CardRemote, SyncOptions, CHUNK_SIZE,
 };
 use frage::repository::{
     MergeOutcome, ObjectKind, PullRequestState, RebaseContinueOutcome, RebaseOutcome, Repository,
@@ -3334,4 +3334,516 @@ fn interactive_merge_non_checked_out_target_stays_atomic() {
     assert_eq!(read(&root.path, "conflict.txt"), "main\n");
     let status = repo.status().unwrap();
     assert!(status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty());
+}
+
+#[test]
+fn local_key_rotation_preserves_state_and_invalidates_credentials() {
+    let root = TempDir::new("local-rotate");
+    let secret = totp::generate_secret();
+    let mut repo = init_local(&root, &secret);
+    let now = now_unix();
+    let totp_code = totp::code_at(&secret[..], now).unwrap();
+
+    write(&root.path, "a.txt", "alpha\n");
+    write(&root.path, "dir/b.txt", "beta\n");
+    repo.add_paths(&["a.txt".to_string(), "dir/b.txt".to_string()])
+        .unwrap();
+    let first = repo.commit("initial", "alice").unwrap();
+    repo.create_branch("feature", None).unwrap();
+    repo.create_tag("v1", Some(&first)).unwrap();
+    let pr = repo
+        .pull_request_create("feature", "main", "Feature PR", "body", "alice")
+        .unwrap();
+    // A staged working change must survive re-encryption of the index.
+    write(&root.path, "a.txt", "staged edit\n");
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+
+    let codes = repo
+        .generate_recovery_codes(2, now, KdfConfig::for_tests)
+        .unwrap();
+    const DEVICE_PASS: &str = "secondary device passphrase 123";
+    let (with_device, _slot) = repo
+        .envelope
+        .with_device_slot(
+            &repo.data_key,
+            "second-pc",
+            DEVICE_PASS,
+            now,
+            KdfConfig::for_tests(),
+        )
+        .unwrap();
+    let (with_grant, pending_invite) = with_device
+        .with_enrollment_grant(&repo.data_key, now, "pending-pc", 600, || {
+            KdfConfig::for_tests()
+        })
+        .unwrap();
+    repo.envelope = with_grant;
+    repo.envelope.write_copies(&repo.meta_dir).unwrap();
+
+    let report_id = repo.state.repo_id.clone();
+    let saved_state = repo.state.clone();
+    let old_data_key = *repo.data_key;
+    let stable_id_key = *repo.envelope.object_id_key(&repo.data_key).unwrap();
+    let object_ids_before: BTreeSet<String> = repo.list_object_ids().unwrap().into_iter().collect();
+    let before_objects = snapshot_tree(&repo.meta_dir.join("OBJECTS"));
+    let before_envelope = fs::read(repo.meta_dir.join(frage::envelope::KEY_FILE_A)).unwrap();
+
+    // Opening (and therefore rotating) requires the current TOTP.
+    assert!(Repository::open(&root.path, PASSPHRASE, "000000", now).is_err());
+
+    const NEW_PASS: &str = "rotated local passphrase 456";
+    let report = repo
+        .rotate_data_key(NEW_PASS, KdfConfig::for_tests())
+        .unwrap();
+    assert_eq!(report.repo_id, report_id);
+    assert_eq!(report.objects_reencrypted, object_ids_before.len());
+    assert_eq!(report.device_slots_removed, 1);
+    assert_eq!(report.recovery_codes_removed, 2);
+    assert_eq!(report.enrollment_grants_removed, 1);
+
+    assert_ne!(*repo.data_key, old_data_key);
+    assert_eq!(
+        *repo.envelope.object_id_key(&repo.data_key).unwrap(),
+        stable_id_key
+    );
+    assert!(repo.envelope.id_key_sealed.is_some());
+    assert_eq!(repo.state, saved_state);
+    assert_eq!(repo.state.branches.get("main"), Some(&first));
+    assert_eq!(repo.state.tags.get("v1"), Some(&first));
+    assert_eq!(repo.state.pull_requests.len(), 1);
+    assert_eq!(repo.state.pull_requests[0].id, pr.id);
+    let object_ids_after: BTreeSet<String> = repo.list_object_ids().unwrap().into_iter().collect();
+    assert_eq!(object_ids_after, object_ids_before);
+    let after_objects = snapshot_tree(&repo.meta_dir.join("OBJECTS"));
+    assert_eq!(
+        after_objects.keys().collect::<Vec<_>>(),
+        before_objects.keys().collect::<Vec<_>>()
+    );
+    for (path, old_bytes) in &before_objects {
+        assert_ne!(
+            after_objects.get(path).unwrap(),
+            old_bytes,
+            "object {path} was not re-encrypted"
+        );
+    }
+    assert_ne!(
+        fs::read(repo.meta_dir.join(frage::envelope::KEY_FILE_A)).unwrap(),
+        before_envelope
+    );
+    assert_ne!(
+        fs::read(repo.meta_dir.join(frage::envelope::KEY_FILE_B)).unwrap(),
+        before_envelope
+    );
+    assert!(repo
+        .envelope
+        .claim_enrollment(
+            &pending_invite,
+            "claim after rotation pass",
+            KdfConfig::for_tests(),
+            now + 1
+        )
+        .is_err());
+
+    // Old credentials no longer open the repository.
+    assert!(Repository::open(&root.path, PASSPHRASE, &totp_code, now).is_err());
+    assert!(Repository::open(&root.path, DEVICE_PASS, &totp_code, now).is_err());
+    assert!(Repository::open_with_recovery_code(&root.path, &codes[0], now).is_err());
+    assert!(Repository::open_with_recovery_code(&root.path, &codes[1], now).is_err());
+
+    // New passphrase works with the same TOTP secret, and all state/data is intact.
+    let opened = Repository::open(&root.path, NEW_PASS, &totp_code, now).unwrap();
+    assert_eq!(*opened.data_key, *repo.data_key);
+    assert_eq!(opened.state, saved_state);
+    assert_eq!(*opened.decrypt_totp_secret().unwrap(), secret[..]);
+    assert!(opened.check_local().is_ok());
+    assert_eq!(read(&root.path, "dir/b.txt"), "beta\n");
+    assert_eq!(
+        opened.state.index.get("a.txt").unwrap().blob,
+        repo.state.index.get("a.txt").unwrap().blob
+    );
+    let log = opened.history(None, false, 10).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].id, first);
+    assert!(Repository::open(&root.path, NEW_PASS, "000000", now).is_err());
+}
+
+#[test]
+fn card_file_key_rotation_reencrypts_all_data_and_preserves_refs() {
+    let card = TempDir::new("rotate-card-file");
+    let pc1 = TempDir::new("rotate-card-pc1");
+    let pc2 = TempDir::new("rotate-card-pc2");
+    let pc3 = TempDir::new("rotate-card-pc3");
+    let pc_invalid = TempDir::new("rotate-card-invalid");
+    let secret = totp::generate_secret();
+    let card_repo = init_card(&card, &secret);
+    let now = now_unix();
+    let totp_code = totp::code_at(&secret[..], now).unwrap();
+    let mut repo1 = clone_repository(&card.path, &pc1.path, PASSPHRASE, &totp_code, now)
+        .unwrap()
+        .repository;
+
+    // Two chunked blobs sharing their first two chunks, plus a small file.
+    let big1 = large_blob(2, 111, 9);
+    let mut big2 = big1[..CHUNK_SIZE * 2].to_vec();
+    big2.extend_from_slice(&[7u8; 333]);
+    write_bytes(&pc1.path, "big1.bin", &big1);
+    write_bytes(&pc1.path, "big2.bin", &big2);
+    write(&pc1.path, "notes.txt", "card rotation\n");
+    repo1
+        .add_paths(&[
+            "big1.bin".to_string(),
+            "big2.bin".to_string(),
+            "notes.txt".to_string(),
+        ])
+        .unwrap();
+    let main_commit = repo1.commit("initial", "alice").unwrap();
+    repo1.create_branch("feature", None).unwrap();
+    repo1.switch_branch("feature").unwrap();
+    write(&pc1.path, "feature.txt", "feature\n");
+    repo1.add_paths(&["feature.txt".to_string()]).unwrap();
+    let feature_commit = repo1.commit("feature work", "alice").unwrap();
+    repo1.switch_branch("main").unwrap();
+    repo1.create_tag("v1", Some(&main_commit)).unwrap();
+    let pr = repo1
+        .pull_request_create("feature", "main", "Feature PR", "body", "alice")
+        .unwrap();
+    repo1
+        .pull_request_comment(pr.id, "bob", "looks good")
+        .unwrap();
+    let push1 = push_repository(&mut repo1, &card.path, PASSPHRASE, &totp_code, now).unwrap();
+    assert_eq!(push1.chunks_pushed, 4);
+    assert_eq!(push1.chunks_reused, 2);
+
+    let mut store = CardStore::open(&card.path).unwrap();
+    let codes = store
+        .generate_recovery_codes(PASSPHRASE, &totp_code, 2, now, KdfConfig::for_tests)
+        .unwrap();
+    let pending_invite = store
+        .create_enrollment_grant(
+            PASSPHRASE,
+            &totp_code,
+            "pending-pc",
+            600,
+            now,
+            KdfConfig::for_tests,
+        )
+        .unwrap();
+    let invite = store
+        .create_enrollment_grant(
+            PASSPHRASE,
+            &totp_code,
+            "laptop-2",
+            600,
+            now,
+            KdfConfig::for_tests,
+        )
+        .unwrap();
+    const DEVICE_PASS: &str = "laptop two device phrase";
+    let enrolled = clone_repository_with_enrollment(
+        &card.path,
+        &pc2.path,
+        &invite,
+        DEVICE_PASS,
+        now + 1,
+        KdfConfig::for_tests,
+    )
+    .unwrap();
+    assert_eq!(enrolled.slot.label, "laptop-2");
+
+    let before = CardRemote::open(&card.path, PASSPHRASE, &totp_code, now).unwrap();
+    let old_data_key = *before.data_key;
+    let old_id_key = *before.id_key;
+    let old_generation = before.metadata.generation;
+    let old_objects: BTreeSet<String> = before.metadata.objects.keys().cloned().collect();
+    let old_chunks: BTreeSet<String> = before.metadata.chunks.keys().cloned().collect();
+    let old_manifests: BTreeSet<String> = before.metadata.manifests.keys().cloned().collect();
+    let old_branches = before.metadata.branches.clone();
+    let old_tags = before.metadata.tags.clone();
+    let old_prs = before.metadata.pull_requests.clone();
+    assert_eq!(old_manifests.len(), 2);
+    assert_eq!(old_chunks.len(), 4);
+    drop(before);
+    let old_envelope_bytes = fs::read(card_repo.join("ENCRYPTION_KEY_A.FRAGE")).unwrap();
+    let old_segments = snapshot_tree(&card_repo.join("CONTENT_SEGMENTS"));
+
+    // Wrong credentials leave the card untouched.
+    assert!(rotate_card_key(
+        &card.path,
+        "wrong card passphrase",
+        &totp_code,
+        "unused new card passphrase",
+        now,
+        KdfConfig::for_tests()
+    )
+    .is_err());
+    assert!(rotate_card_key(
+        &card.path,
+        PASSPHRASE,
+        "000000",
+        "unused new card passphrase",
+        now,
+        KdfConfig::for_tests()
+    )
+    .is_err());
+    assert_eq!(
+        fs::read(card_repo.join("ENCRYPTION_KEY_A.FRAGE")).unwrap(),
+        old_envelope_bytes
+    );
+
+    const NEW_CARD_PASS: &str = "rotated card passphrase 789";
+    let report = rotate_card_key(
+        &card.path,
+        PASSPHRASE,
+        &totp_code,
+        NEW_CARD_PASS,
+        now,
+        KdfConfig::for_tests(),
+    )
+    .unwrap();
+    assert_eq!(report.repository_id, repo1.state.repo_id);
+    assert_eq!(report.generation, old_generation + 1);
+    assert_eq!(
+        report.objects_reencrypted,
+        old_objects.len() + old_manifests.len()
+    );
+    assert_eq!(report.chunks_reencrypted, 4);
+    assert!(report.segments_written >= 1);
+    assert!(report.segments_removed >= 1);
+    assert!(report.metadata_files_removed >= 1);
+    assert_eq!(report.device_slots_removed, 1);
+    assert_eq!(report.recovery_codes_removed, 2);
+    assert_eq!(report.enrollment_grants_removed, 1);
+
+    // All encrypted material on the card changed and is cleaned up.
+    assert_ne!(
+        fs::read(card_repo.join("ENCRYPTION_KEY_A.FRAGE")).unwrap(),
+        old_envelope_bytes
+    );
+    assert_ne!(
+        fs::read(card_repo.join("ENCRYPTION_KEY_B.FRAGE")).unwrap(),
+        old_envelope_bytes
+    );
+    let new_segments = snapshot_tree(&card_repo.join("CONTENT_SEGMENTS"));
+    assert!(!new_segments.is_empty());
+    for path in new_segments.keys() {
+        assert!(path.ends_with(".FRAGE"), "{path}");
+        assert!(!old_segments.contains_key(path), "old segment kept: {path}");
+    }
+    assert!(!card_repo
+        .join("METADATA_LOG")
+        .join(format!("{:08}.FRAGE", old_generation))
+        .exists());
+    assert!(check_card(&card.path, NEW_CARD_PASS, &totp_code, now).is_ok());
+
+    // Old credentials and pending invites are invalid on the card.
+    assert!(CardRemote::open(&card.path, PASSPHRASE, &totp_code, now).is_err());
+    assert!(CardRemote::open(&card.path, DEVICE_PASS, &totp_code, now).is_err());
+    assert!(CardRemote::open(&card.path, "wrong", &totp_code, now).is_err());
+    let store = CardStore::open(&card.path).unwrap();
+    assert!(store.envelope.id_key_sealed.is_some());
+    assert!(store.envelope.device_slots.is_empty());
+    assert!(store.envelope.recovery_codes.is_empty());
+    assert!(store.envelope.enrollment_grants.is_empty());
+    assert!(store.unlock_with_recovery_code(&codes[0], now).is_err());
+    assert!(store.unlock_with_recovery_code(&codes[1], now).is_err());
+    drop(store);
+    let err = clone_repository_with_enrollment(
+        &card.path,
+        &pc_invalid.path,
+        &pending_invite,
+        "invalid enroll passphrase",
+        now + 2,
+        KdfConfig::for_tests,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        format!("{err:#}").contains("not recognized") || format!("{err:#}").contains("already"),
+        "{err:#}"
+    );
+    assert!(!pc_invalid.path.join(".frage").exists());
+
+    // New passphrase opens the rotated card with identical IDs, chunks, refs and PRs.
+    let view = CardRemote::open(&card.path, NEW_CARD_PASS, &totp_code, now).unwrap();
+    assert_ne!(*view.data_key, old_data_key);
+    assert_eq!(*view.id_key, old_id_key);
+    assert_eq!(
+        view.metadata
+            .objects
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        old_objects
+    );
+    assert_eq!(
+        view.metadata
+            .chunks
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        old_chunks
+    );
+    assert_eq!(
+        view.metadata
+            .manifests
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        old_manifests
+    );
+    assert_eq!(view.metadata.branches, old_branches);
+    assert_eq!(view.metadata.tags, old_tags);
+    assert_eq!(view.metadata.pull_requests, old_prs);
+    assert_eq!(
+        repo1.read_commit(&feature_commit).unwrap().message,
+        "feature work"
+    );
+    assert_eq!(view.metadata.branches.get("feature"), Some(&feature_commit));
+    assert_eq!(view.metadata.branches.get("main"), Some(&main_commit));
+    drop(view);
+
+    // Existing clones keep their own local key and sync using the new card passphrase.
+    let mut repo1 = Repository::open(&pc1.path, PASSPHRASE, &totp_code, now).unwrap();
+    assert!(repo1.check_local().is_ok());
+    assert_eq!(read_bytes(&pc1.path, "big1.bin"), big1);
+    assert_eq!(read_bytes(&pc1.path, "big2.bin"), big2);
+    write(&pc1.path, "after-rotate.txt", "from old clone\n");
+    repo1.add_paths(&["after-rotate.txt".to_string()]).unwrap();
+    repo1.commit("after rotation", "alice").unwrap();
+    let push2 = push_repository(&mut repo1, &card.path, NEW_CARD_PASS, &totp_code, now).unwrap();
+    assert_eq!(push2.generation, report.generation + 1);
+    assert_eq!(push2.objects_pushed, 3);
+    assert_eq!(push2.chunks_pushed, 0);
+    assert_eq!(push2.chunks_reused, 0);
+    assert!(push_repository(&mut repo1, &card.path, DEVICE_PASS, &totp_code, now).is_err());
+
+    // A fresh clone sees every file and the preserved history/tags/PRs.
+    let mut repo3 = clone_repository(&card.path, &pc3.path, NEW_CARD_PASS, &totp_code, now)
+        .unwrap()
+        .repository;
+    assert_eq!(read(&pc3.path, "notes.txt"), "card rotation\n");
+    assert_eq!(read_bytes(&pc3.path, "big1.bin"), big1);
+    assert_eq!(read_bytes(&pc3.path, "big2.bin"), big2);
+    assert_eq!(read(&pc3.path, "after-rotate.txt"), "from old clone\n");
+    assert_eq!(repo3.state.branches.get("feature"), Some(&feature_commit));
+    assert_eq!(repo3.state.tags.get("v1"), Some(&main_commit));
+    let echoed = repo3.pull_request_get(pr.id).unwrap();
+    assert_eq!(echoed.title, "Feature PR");
+    assert_eq!(echoed.comments.len(), 1);
+    assert!(repo3.check_local().is_ok());
+    repo3.switch_branch("feature").unwrap();
+    assert_eq!(read(&pc3.path, "feature.txt"), "feature\n");
+    repo3.switch_branch("main").unwrap();
+    assert!(!pc3.path.join("feature.txt").exists());
+
+    // New push from the fresh clone can be pulled by an old clone with the new passphrase.
+    write(&pc3.path, "from-pc3.txt", "new clone\n");
+    repo3.add_paths(&["from-pc3.txt".to_string()]).unwrap();
+    repo3.commit("from pc3", "carol").unwrap();
+    push_repository(&mut repo3, &card.path, NEW_CARD_PASS, &totp_code, now).unwrap();
+    let pull = pull_repository(&mut repo1, &card.path, NEW_CARD_PASS, &totp_code, now).unwrap();
+    assert_eq!(read(&pc1.path, "from-pc3.txt"), "new clone\n");
+    assert_eq!(read(&pc1.path, "notes.txt"), "card rotation\n");
+    assert!(pull.generation >= report.generation + 2);
+
+    // The enrolled device's local clone still unlocks locally but its old card
+    // device slot no longer works against the card.
+    let local2 = Repository::open(&pc2.path, DEVICE_PASS, &totp_code, now).unwrap();
+    assert_eq!(read(&pc2.path, "notes.txt"), "card rotation\n");
+    assert!(local2.check_local().is_ok());
+    assert!(push_repository(
+        &mut Repository::open(&pc2.path, DEVICE_PASS, &totp_code, now).unwrap(),
+        &card.path,
+        DEVICE_PASS,
+        &totp_code,
+        now
+    )
+    .is_err());
+}
+
+#[test]
+fn raw_image_key_rotation_persists_to_image() {
+    let dir = TempDir::new("rotate-raw");
+    let pc1 = TempDir::new("rotate-raw-pc1");
+    let pc2 = TempDir::new("rotate-raw-pc2");
+    let secret = totp::generate_secret();
+    let now = now_unix();
+    let totp_code = totp::code_at(&secret[..], now).unwrap();
+    let image = dir.path.join("card.FRAGE.img");
+
+    let store =
+        CardStore::initialize_raw(&image, PASSPHRASE, &secret[..], KdfConfig::for_tests()).unwrap();
+    drop(store);
+    let mut repo1 = clone_repository(&image, &pc1.path, PASSPHRASE, &totp_code, now)
+        .unwrap()
+        .repository;
+    let big = large_blob(2, 222, 33);
+    write_bytes(&pc1.path, "big.bin", &big);
+    write(&pc1.path, "notes.txt", "raw before rotate\n");
+    repo1
+        .add_paths(&["big.bin".to_string(), "notes.txt".to_string()])
+        .unwrap();
+    repo1.commit("before rotate", "alice").unwrap();
+    let push1 = push_repository(&mut repo1, &image, PASSPHRASE, &totp_code, now).unwrap();
+    assert_eq!(push1.chunks_pushed, 3);
+    let old_image_bytes = fs::read(&image).unwrap();
+    let old_view = CardRemote::open(&image, PASSPHRASE, &totp_code, now).unwrap();
+    let old_dek = *old_view.data_key;
+    drop(old_view);
+
+    // Failed rotation must leave the image byte-for-byte untouched.
+    assert!(rotate_card_key(
+        &image,
+        "wrong passphrase",
+        &totp_code,
+        "new raw passphrase 123",
+        now,
+        KdfConfig::for_tests()
+    )
+    .is_err());
+    assert_eq!(fs::read(&image).unwrap(), old_image_bytes);
+
+    const NEW_PASS: &str = "rotated raw passphrase 456";
+    let report = rotate_card_key(
+        &image,
+        PASSPHRASE,
+        &totp_code,
+        NEW_PASS,
+        now,
+        KdfConfig::for_tests(),
+    )
+    .unwrap();
+    assert_eq!(report.chunks_reencrypted, 3);
+    assert_eq!(report.generation, 3);
+    let rotated_image_bytes = fs::read(&image).unwrap();
+    assert_ne!(rotated_image_bytes, old_image_bytes);
+    assert!(!dir.path.join("FRAGE").exists());
+
+    assert!(CardRemote::open(&image, PASSPHRASE, &totp_code, now).is_err());
+    let view = CardRemote::open(&image, NEW_PASS, &totp_code, now).unwrap();
+    assert_ne!(*view.data_key, old_dek);
+    assert!(view.metadata.manifests.len() == 1);
+    drop(view);
+    let check = check_card(&image, NEW_PASS, &totp_code, now).unwrap();
+    assert_eq!(check.generation, 3);
+    assert_eq!(check.chunks_checked, 3);
+
+    // Fresh clone works; old clone still unlocks locally and can push with new passphrase.
+    let repo2 = clone_repository(&image, &pc2.path, NEW_PASS, &totp_code, now)
+        .unwrap()
+        .repository;
+    assert_eq!(read(&pc2.path, "notes.txt"), "raw before rotate\n");
+    assert_eq!(read_bytes(&pc2.path, "big.bin"), big);
+    let main_before = repo1.head_commit().unwrap();
+    assert_eq!(repo2.state.branches.get("main"), Some(&main_before));
+    let mut repo1 = Repository::open(&pc1.path, PASSPHRASE, &totp_code, now).unwrap();
+    write(&pc1.path, "after.txt", "old clone raw push\n");
+    repo1.add_paths(&["after.txt".to_string()]).unwrap();
+    repo1.commit("after raw rotation", "alice").unwrap();
+    let push2 = push_repository(&mut repo1, &image, NEW_PASS, &totp_code, now).unwrap();
+    assert_eq!(push2.generation, 4);
+    assert_eq!(push2.objects_pushed, 3);
+    assert_ne!(fs::read(&image).unwrap(), rotated_image_bytes);
+    let check = check_card(&image, NEW_PASS, &totp_code, now).unwrap();
+    assert_eq!(check.generation, 4);
 }

@@ -9,7 +9,7 @@ use frage::pull_request::default_author;
 use frage::remote::{
     check_card, clone_repository, clone_repository_with_enrollment,
     clone_repository_with_recovery_code, compact_card_with_options, pull_repository_with_options,
-    push_repository_with_options, recover_card, CardCheckReport, SyncOptions,
+    push_repository_with_options, recover_card, rotate_card_key, CardCheckReport, SyncOptions,
 };
 use frage::repository::{
     render_diff, validate_ref_name, MergeOutcome, PendingOperation, RebaseContinueOutcome,
@@ -71,6 +71,11 @@ enum Command {
     Passphrase {
         #[command(subcommand)]
         action: PassphraseAction,
+    },
+    /// Rotate the repository data key and re-encrypt existing local or card data.
+    RotateKey {
+        /// Local repository or card path (defaults to the local repository).
+        path: Option<PathBuf>,
     },
     /// Manage enrolled devices on a card key envelope.
     Device {
@@ -364,6 +369,7 @@ fn run() -> Result<()> {
         Command::Unlock { path } => cmd_unlock(path),
         Command::Recovery { action } => cmd_recovery(repository.as_deref(), action),
         Command::Passphrase { action } => cmd_passphrase(repository.as_deref(), action),
+        Command::RotateKey { path } => cmd_rotate_key(repository.as_deref(), path),
         Command::Device { action } => cmd_device(action),
         Command::Check { path } => cmd_check(path),
         Command::Recover { path } => cmd_recover(path),
@@ -498,6 +504,18 @@ fn read_new_passphrase_from_env() -> Result<Zeroizing<String>> {
         "New repository passphrase (minimum 12 characters): ",
         "Repeat new repository passphrase: ",
     )
+}
+
+/// Passphrase to protect the rotated data key. If FRAGE_NEW_PASSPHRASE is not
+/// set, the current passphrase is kept.
+fn read_rotation_passphrase(current: &str) -> Result<Zeroizing<String>> {
+    if let Ok(value) = std::env::var("FRAGE_NEW_PASSPHRASE") {
+        if value.chars().count() < 12 {
+            bail!("FRAGE_NEW_PASSPHRASE must be at least 12 characters");
+        }
+        return Ok(Zeroizing::new(value));
+    }
+    Ok(Zeroizing::new(current.to_string()))
 }
 
 fn read_totp_code(prompt: &str) -> Result<String> {
@@ -903,6 +921,72 @@ fn cmd_passphrase(repository: Option<&Path>, action: PassphraseAction) -> Result
             Ok(())
         }
     }
+}
+
+fn cmd_rotate_key(repository: Option<&Path>, path: Option<PathBuf>) -> Result<()> {
+    let old_passphrase = read_passphrase("Current repository passphrase: ")?;
+    let code = read_totp_code("Current 6-digit TOTP code: ")?;
+    let new_passphrase = read_rotation_passphrase(&old_passphrase)?;
+    let now = now_unix();
+    match classify_repo_path(repository, path.as_deref())? {
+        RepoLocation::Local(root) => {
+            let mut repo = Repository::open(&root, &old_passphrase, &code, now)?;
+            let report = repo.rotate_data_key(&new_passphrase, KdfConfig::generate())?;
+            println!("Rotated local repository data key.");
+            println!("  Repository ID:          {}", report.repo_id);
+            println!("  Objects re-encrypted:   {}", report.objects_reencrypted);
+            println!("  Device slots cleared:   {}", report.device_slots_removed);
+            println!(
+                "  Recovery codes cleared: {}",
+                report.recovery_codes_removed
+            );
+            println!(
+                "  Enrollment invites cleared: {}",
+                report.enrollment_grants_removed
+            );
+        }
+        RepoLocation::Card(card) => {
+            let report = rotate_card_key(
+                &card,
+                &old_passphrase,
+                &code,
+                &new_passphrase,
+                now,
+                KdfConfig::generate(),
+            )?;
+            println!(
+                "Rotated card repository data key to generation {}.",
+                report.generation
+            );
+            println!("  Repository ID:          {}", report.repository_id);
+            println!("  Objects re-encrypted:   {}", report.objects_reencrypted);
+            println!("  Chunks re-encrypted:    {}", report.chunks_reencrypted);
+            println!("  Segments written:       {}", report.segments_written);
+            println!("  Old segments removed:   {}", report.segments_removed);
+            println!(
+                "  Old metadata files removed: {}",
+                report.metadata_files_removed
+            );
+            println!(
+                "  Stale partials removed: {}",
+                report.stale_partials_removed
+            );
+            println!("  Device slots cleared:   {}", report.device_slots_removed);
+            println!(
+                "  Recovery codes cleared: {}",
+                report.recovery_codes_removed
+            );
+            println!(
+                "  Enrollment invites cleared: {}",
+                report.enrollment_grants_removed
+            );
+        }
+    }
+    println!("Object IDs and refs are unchanged.");
+    println!(
+        "The envelope now uses the new data key; old recovery codes, device credentials and enrollment invites are invalid."
+    );
+    Ok(())
 }
 
 fn cmd_device(action: DeviceAction) -> Result<()> {

@@ -481,6 +481,7 @@ fn run_frage(
     command
         .args(args)
         .env("FRAGE_STATE_DIR", state)
+        .env_remove("FRAGE_NEW_PASSPHRASE")
         .stdin(Stdio::null());
     for (key, value) in envs {
         command.env(key, value);
@@ -658,4 +659,132 @@ fn cli_interactive_merge_and_rebase_continue_abort() {
     );
     let status = repo.status().unwrap();
     assert!(status.staged.is_empty() && status.unstaged.is_empty() && status.untracked.is_empty());
+}
+
+#[test]
+fn cli_rotate_key_local_and_card() {
+    let root = TempDir::new("rotate-local");
+    let state = TempDir::new("rotate-state");
+    let secret = totp::generate_secret();
+    let mut repo =
+        Repository::initialize_local(&root.path, PASSPHRASE, &secret[..], KdfConfig::for_tests())
+            .unwrap();
+    fs::write(root.path.join("a.txt"), "a\n").unwrap();
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    let head = repo.commit("initial", "alice").unwrap();
+    let now = now_unix();
+    let codes = repo
+        .generate_recovery_codes(2, now, KdfConfig::for_tests)
+        .unwrap();
+    let old_data_key = *repo.data_key;
+    drop(repo);
+
+    let root_s = root.path.to_str().unwrap().to_string();
+    let code = totp::code_at(&secret[..], now_unix()).unwrap();
+    const NEW_PASS: &str = "cli rotated local passphrase 123";
+    let (ok, stdout, stderr) = run_frage(
+        &["--repository", &root_s, "rotate-key"],
+        &[
+            ("FRAGE_PASSPHRASE", PASSPHRASE),
+            ("FRAGE_TOTP", &code),
+            ("FRAGE_NEW_PASSPHRASE", NEW_PASS),
+        ],
+        &state.path,
+    );
+    assert!(
+        ok,
+        "rotate-key local failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Rotated local repository data key."),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("Objects re-encrypted:"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Recovery codes cleared: 2"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Object IDs and refs are unchanged."),
+        "stdout: {stdout}"
+    );
+    assert!(Repository::open(&root.path, PASSPHRASE, &code, now_unix()).is_err());
+    assert!(Repository::open_with_recovery_code(&root.path, &codes[0], now_unix()).is_err());
+    let reopened = Repository::open(&root.path, NEW_PASS, &code, now_unix()).unwrap();
+    assert_ne!(*reopened.data_key, old_data_key);
+    assert_eq!(reopened.state.branches.get("main"), Some(&head));
+    assert_eq!(fs::read_to_string(root.path.join("a.txt")).unwrap(), "a\n");
+    assert_eq!(*reopened.decrypt_totp_secret().unwrap(), secret[..]);
+    assert!(reopened.check_local().is_ok());
+
+    // Card rotation through the CLI: omitting FRAGE_NEW_PASSPHRASE keeps the
+    // current passphrase while still rotating and re-encrypting under a fresh key.
+    let card = TempDir::new("rotate-card");
+    let pc = TempDir::new("rotate-pc");
+    let secret = totp::generate_secret();
+    let now = now_unix();
+    let code = totp::code_at(&secret[..], now).unwrap();
+    CardStore::initialize(&card.path, PASSPHRASE, &secret[..], KdfConfig::for_tests()).unwrap();
+    let mut local = clone_repository(&card.path, &pc.path, PASSPHRASE, &code, now)
+        .unwrap()
+        .repository;
+    fs::write(pc.path.join("card.txt"), "card data\n").unwrap();
+    local.add_paths(&["card.txt".to_string()]).unwrap();
+    let card_head = local.commit("card commit", "alice").unwrap();
+    let pushed = push_repository(&mut local, &card.path, PASSPHRASE, &code, now).unwrap();
+    assert_eq!(pushed.generation, 2);
+    let old_card_key = *CardRemote::open(&card.path, PASSPHRASE, &code, now)
+        .unwrap()
+        .data_key;
+    let mut store = CardStore::open(&card.path).unwrap();
+    let card_codes = store
+        .generate_recovery_codes(PASSPHRASE, &code, 1, now, KdfConfig::for_tests)
+        .unwrap();
+    drop(store);
+    drop(local);
+
+    let card_s = card.path.to_str().unwrap().to_string();
+    let code2 = totp::code_at(&secret[..], now_unix()).unwrap();
+    let (ok, stdout, stderr) = run_frage(
+        &["rotate-key", &card_s],
+        &[("FRAGE_PASSPHRASE", PASSPHRASE), ("FRAGE_TOTP", &code2)],
+        &state.path,
+    );
+    assert!(
+        ok,
+        "rotate-key card failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Rotated card repository data key to generation 3."),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("Chunks re-encrypted:"), "stdout: {stdout}");
+    assert!(stdout.contains("Old segments removed:"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Recovery codes cleared: 1"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Object IDs and refs are unchanged."),
+        "stdout: {stdout}"
+    );
+    let check = check_card(&card.path, PASSPHRASE, &code2, now_unix()).unwrap();
+    assert_eq!(check.generation, 3);
+    let rotated = CardRemote::open(&card.path, PASSPHRASE, &code2, now_unix()).unwrap();
+    assert_ne!(*rotated.data_key, old_card_key);
+    assert_eq!(rotated.metadata.branches.get("main"), Some(&card_head));
+    drop(rotated);
+    assert!(CardStore::open(&card.path)
+        .unwrap()
+        .unlock_with_recovery_code(&card_codes[0], now_unix())
+        .is_err());
+    let fresh = TempDir::new("rotate-fresh");
+    let fresh_repo = clone_repository(&card.path, &fresh.path, PASSPHRASE, &code2, now_unix())
+        .unwrap()
+        .repository;
+    assert_eq!(fresh_repo.state.branches.get("main"), Some(&card_head));
+    assert_eq!(
+        fs::read_to_string(fresh.path.join("card.txt")).unwrap(),
+        "card data\n"
+    );
 }

@@ -206,10 +206,6 @@ fn segment_key(dek: &[u8; KEY_LEN]) -> Zeroizing<[u8; 32]> {
     subkey(dek, "frage/segment-record/v1")
 }
 
-fn id_key(dek: &[u8; KEY_LEN]) -> Zeroizing<[u8; 32]> {
-    subkey(dek, "frage/object-id/v1")
-}
-
 fn metadata_aad(repo_id: &str, generation: u64) -> Vec<u8> {
     format!("{FORMAT}|{METADATA_FILE_KIND}|{repo_id}|{generation}").into_bytes()
 }
@@ -332,6 +328,9 @@ pub struct CardRemote {
     pub repo_dir: PathBuf,
     pub envelope: KeyEnvelope,
     pub data_key: Zeroizing<[u8; KEY_LEN]>,
+    /// Stable object/chunk/manifest ID key. For rotated envelopes this is
+    /// sealed in the envelope; legacy envelopes derive it from `data_key`.
+    pub id_key: Zeroizing<[u8; 32]>,
     pub superblock: SuperblockPayload,
     pub superblock_slot: Slot,
     pub metadata: CardMetadata,
@@ -352,6 +351,7 @@ impl CardRemote {
         let raw = store.raw.clone();
         let unlocked = store.unlock(passphrase, totp_code, unix_seconds)?;
         let data_key = unlocked.data_key;
+        let id_key = store.envelope.object_id_key(&data_key)?;
         let repo_id = store.envelope.repo_id.clone();
         let key = metadata_key(&data_key);
         let metadata = if unlocked.superblock.metadata_length == 0 {
@@ -391,6 +391,7 @@ impl CardRemote {
             repo_dir: store.repo_dir,
             envelope: store.envelope,
             data_key,
+            id_key,
             superblock: unlocked.superblock,
             superblock_slot: unlocked.superblock_slot,
             metadata,
@@ -412,6 +413,7 @@ impl CardRemote {
         if repo_id != expected_repo_id {
             bail!("card belongs to a different repository");
         }
+        let id_key = store.envelope.object_id_key(data_key)?;
         let (superblock, superblock_slot) =
             superblock::load_best(&store.repo_dir, data_key, &repo_id)?;
         let key = metadata_key(data_key);
@@ -452,6 +454,7 @@ impl CardRemote {
             repo_dir: store.repo_dir,
             envelope: store.envelope,
             data_key: Zeroizing::new(*data_key),
+            id_key,
             superblock,
             superblock_slot,
             metadata,
@@ -483,6 +486,7 @@ impl CardRemote {
             return read_object_record(
                 &self.repo_dir,
                 &self.data_key,
+                &self.id_key,
                 &self.metadata.repo_id,
                 loc,
                 Some(id),
@@ -492,6 +496,7 @@ impl CardRemote {
             let data = read_manifest_blob(
                 &self.repo_dir,
                 &self.data_key,
+                &self.id_key,
                 &self.metadata.repo_id,
                 &self.metadata,
                 id,
@@ -504,7 +509,11 @@ impl CardRemote {
 
     /// Write a new metadata generation (both copies + superblocks) after all
     /// new segments have been written and verified.
-    pub fn commit_metadata(&mut self, mut meta: CardMetadata) -> Result<u64> {
+    pub fn commit_metadata(&mut self, meta: CardMetadata) -> Result<u64> {
+        self.commit_metadata_inner(meta, true)
+    }
+
+    fn commit_metadata_inner(&mut self, mut meta: CardMetadata, persist: bool) -> Result<u64> {
         let new_generation = self
             .superblock
             .generation
@@ -561,7 +570,9 @@ impl CardRemote {
         if best.generation != new_generation {
             bail!("superblock verification returned an older generation");
         }
-        self.persist_raw()?;
+        if persist {
+            self.persist_raw()?;
+        }
         self.superblock = best;
         self.superblock_slot = slot;
         self.metadata = meta;
@@ -586,6 +597,7 @@ impl SegmentWriter {
     fn create(
         repo_dir: &Path,
         dek: &[u8; KEY_LEN],
+        id_key: &[u8; 32],
         repo_id: &str,
         segment_id: u64,
     ) -> Result<Self> {
@@ -607,7 +619,7 @@ impl SegmentWriter {
             offset: 0,
             next_index: 0,
             key: segment_key(dek),
-            id_key: id_key(dek),
+            id_key: Zeroizing::new(*id_key),
             records: Vec::new(),
         })
     }
@@ -693,6 +705,7 @@ struct SegmentSinkSummary {
 struct SegmentSink<'a> {
     repo_dir: &'a Path,
     dek: &'a [u8; KEY_LEN],
+    id_key: &'a [u8; 32],
     repo_id: &'a str,
     staging: &'a mut PushStaging,
     current: Option<SegmentWriter>,
@@ -705,6 +718,7 @@ impl<'a> SegmentSink<'a> {
     fn new(
         repo_dir: &'a Path,
         dek: &'a [u8; KEY_LEN],
+        id_key: &'a [u8; 32],
         repo_id: &'a str,
         staging: &'a mut PushStaging,
         start_segment: u64,
@@ -712,6 +726,7 @@ impl<'a> SegmentSink<'a> {
         Self {
             repo_dir,
             dek,
+            id_key,
             repo_id,
             staging,
             current: None,
@@ -745,7 +760,13 @@ impl<'a> SegmentSink<'a> {
             }
             let segment_id = self.next_segment;
             self.next_segment += 1;
-            let writer = SegmentWriter::create(self.repo_dir, self.dek, self.repo_id, segment_id)?;
+            let writer = SegmentWriter::create(
+                self.repo_dir,
+                self.dek,
+                self.id_key,
+                self.repo_id,
+                segment_id,
+            )?;
             self.staging.track(&writer.part_path, &writer.final_path);
             self.created_segments.insert(segment_id);
             self.current = Some(writer);
@@ -935,6 +956,7 @@ fn parse_record_plaintext(
 fn read_record(
     repo_dir: &Path,
     dek: &[u8; KEY_LEN],
+    id_key: &[u8; 32],
     repo_id: &str,
     loc: &RemoteObjectLoc,
     expected_id: Option<&str>,
@@ -957,8 +979,7 @@ fn read_record(
     let key = segment_key(dek);
     let plaintext = open_bytes(&key, &sealed, &record_aad(repo_id, loc.segment, loc.index))
         .context("authenticating segment record")?;
-    let id_k = id_key(dek);
-    let (kind, id, data) = parse_record_plaintext(&plaintext, &id_k)?;
+    let (kind, id, data) = parse_record_plaintext(&plaintext, id_key)?;
     if let Some(expected) = expected_id {
         if id != expected {
             bail!("segment record holds {id}, expected {expected}");
@@ -970,11 +991,12 @@ fn read_record(
 fn read_object_record(
     repo_dir: &Path,
     dek: &[u8; KEY_LEN],
+    id_key: &[u8; 32],
     repo_id: &str,
     loc: &RemoteObjectLoc,
     expected_id: Option<&str>,
 ) -> Result<(ObjectKind, String, Vec<u8>)> {
-    match read_record(repo_dir, dek, repo_id, loc, expected_id)? {
+    match read_record(repo_dir, dek, id_key, repo_id, loc, expected_id)? {
         (RecordKind::Object(kind), id, data) => Ok((kind, id, data)),
         (RecordKind::Chunk, id, _) => {
             bail!("segment record holds chunk {id}, expected an object")
@@ -985,11 +1007,12 @@ fn read_object_record(
 fn read_chunk_record(
     repo_dir: &Path,
     dek: &[u8; KEY_LEN],
+    id_key: &[u8; 32],
     repo_id: &str,
     loc: &RemoteObjectLoc,
     expected_id: Option<&str>,
 ) -> Result<(String, Vec<u8>)> {
-    match read_record(repo_dir, dek, repo_id, loc, expected_id)? {
+    match read_record(repo_dir, dek, id_key, repo_id, loc, expected_id)? {
         (RecordKind::Chunk, id, data) => Ok((id, data)),
         (RecordKind::Object(kind), id, _) => bail!(
             "segment record holds object {id}, expected a content chunk (marker {})",
@@ -1004,6 +1027,7 @@ fn read_chunk_record(
 fn read_manifest_blob(
     repo_dir: &Path,
     dek: &[u8; KEY_LEN],
+    id_key: &[u8; 32],
     repo_id: &str,
     metadata: &CardMetadata,
     id: &str,
@@ -1014,7 +1038,8 @@ fn read_manifest_blob(
         let loc = metadata.chunks.get(chunk_id).ok_or_else(|| {
             anyhow!("chunked blob manifest {id} references missing chunk {chunk_id}")
         })?;
-        let (actual, chunk) = read_chunk_record(repo_dir, dek, repo_id, loc, Some(chunk_id))?;
+        let (actual, chunk) =
+            read_chunk_record(repo_dir, dek, id_key, repo_id, loc, Some(chunk_id))?;
         if actual != *chunk_id {
             bail!("card chunk id mismatch for {chunk_id}");
         }
@@ -1023,7 +1048,7 @@ fn read_manifest_blob(
     if data.len() as u64 != manifest.length {
         bail!("chunked blob {id} length does not match its manifest");
     }
-    let computed = compute_object_id(&id_key(dek), ObjectKind::Blob, &data);
+    let computed = compute_object_id(id_key, ObjectKind::Blob, &data);
     if computed != id {
         bail!("chunked blob id mismatch for {id}");
     }
@@ -1808,7 +1833,6 @@ fn push_repository_with_card(
     let mut manifests = card.metadata.manifests.clone();
     let start_segment =
         next_free_segment_id(&card.repo_dir, card.metadata.next_segment)?.max(stale_next);
-    let card_id_key = id_key(&card.data_key);
     // Declared before `sink` so on error the open segment writer is dropped
     // (closing its file handle) before the guard removes staged files. On
     // Windows an open file cannot be deleted.
@@ -1816,6 +1840,7 @@ fn push_repository_with_card(
     let mut sink = SegmentSink::new(
         &card.repo_dir,
         &card.data_key,
+        &card.id_key,
         &card.metadata.repo_id,
         &mut staging,
         start_segment,
@@ -1837,7 +1862,7 @@ fn push_repository_with_card(
             // Large blobs are stored as content-addressed chunks plus a
             // manifest; identical chunks are written only once.
             let before = chunks.len();
-            let manifest = write_chunked_blob(&mut sink, &card_id_key, &mut chunks, &data)?;
+            let manifest = write_chunked_blob(&mut sink, &card.id_key, &mut chunks, &data)?;
             let new_chunks = chunks.len() - before;
             chunks_pushed += new_chunks;
             chunks_reused += manifest.chunks.len().saturating_sub(new_chunks);
@@ -2050,7 +2075,6 @@ pub fn compact_card_with_options(
     let (stale_removed, stale_next) = clean_stale_partials(&card.repo_dir)?;
     let start_segment =
         next_free_segment_id(&card.repo_dir, card.metadata.next_segment)?.max(stale_next);
-    let card_id_key = id_key(&card.data_key);
     // Same drop-order requirement as push: staging is declared before the
     // sink so an open writer is closed before staged files are removed on
     // error.
@@ -2058,6 +2082,7 @@ pub fn compact_card_with_options(
     let mut sink = SegmentSink::new(
         &card.repo_dir,
         &card.data_key,
+        &card.id_key,
         &card.metadata.repo_id,
         &mut staging,
         start_segment,
@@ -2074,7 +2099,7 @@ pub fn compact_card_with_options(
         if kind == ObjectKind::Blob && data.len() >= CHUNK_SIZE {
             // Keep chunk deduplication across compaction: chunk ids are
             // content-addressed, so identical chunks are rewritten once.
-            let manifest = write_chunked_blob(&mut sink, &card_id_key, &mut new_chunks, &data)?;
+            let manifest = write_chunked_blob(&mut sink, &card.id_key, &mut new_chunks, &data)?;
             new_manifests.insert(id.clone(), manifest);
         } else {
             let loc = sink.append_record(RecordKind::Object(kind), id, &data)?;
@@ -2134,6 +2159,304 @@ pub fn compact_card_with_options(
         metadata_files_removed,
         stale_partials_removed: stale_removed + trailing_partials_removed,
         previous_generation_kept,
+    })
+}
+
+#[derive(Debug)]
+pub struct CardKeyRotationReport {
+    pub repository_id: String,
+    pub generation: u64,
+    /// Direct objects plus chunked blob manifests re-encrypted.
+    pub objects_reencrypted: usize,
+    /// Content chunks re-encrypted.
+    pub chunks_reencrypted: usize,
+    pub segments_written: usize,
+    pub segments_removed: usize,
+    pub metadata_files_removed: usize,
+    pub stale_partials_removed: usize,
+    pub device_slots_removed: usize,
+    pub recovery_codes_removed: usize,
+    pub enrollment_grants_removed: usize,
+}
+
+fn restore_file_snapshot(path: &Path, old: &Option<Vec<u8>>) {
+    match old {
+        Some(bytes) => {
+            let _ = write_file_durable(path, bytes);
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Rotate the card repository data key and re-encrypt every stored object,
+/// chunk, blob manifest, metadata generation and superblock under the new key.
+///
+/// The stable object/chunk/manifest ID key is preserved in the rotated key
+/// envelope, so branches, tags, pull requests and object IDs do not change.
+/// Device slots, recovery codes and pending enrollment grants are cleared.
+/// The old metadata generations and segments are removed after the new
+/// generation and envelope have been written and fully read-back verified.
+///
+/// In-process failures after publication starts restore the old envelope and
+/// superblocks and remove the new metadata/segments. Raw-image cards are
+/// exported only once, after the complete rotation and cleanup succeed.
+pub fn rotate_card_key(
+    card_path: &Path,
+    passphrase: &str,
+    totp_code: &str,
+    new_passphrase: &str,
+    unix_seconds: u64,
+    new_kdf: crate::crypto::KdfConfig,
+) -> Result<CardKeyRotationReport> {
+    check_card(card_path, passphrase, totp_code, unix_seconds)
+        .context("card failed strict verification before key rotation")?;
+    let mut card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
+    let repo_id = card.metadata.repo_id.clone();
+    let device_slots_removed = card.envelope.device_slots.len();
+    let recovery_codes_removed = card.envelope.recovery_codes.len();
+    let enrollment_grants_removed = card.envelope.enrollment_grants.len();
+
+    let (rotated_envelope, new_dek) =
+        card.envelope
+            .rotate_data_key(&card.data_key, new_passphrase, new_kdf)?;
+    let new_id_key = rotated_envelope.object_id_key(&new_dek)?;
+    if *new_id_key != *card.id_key {
+        bail!("rotated card envelope did not preserve the object-id key");
+    }
+
+    let new_generation = card
+        .superblock
+        .generation
+        .max(card.metadata.generation)
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("generation overflow"))?;
+    let (stale_removed, stale_next) = clean_stale_partials(&card.repo_dir)?;
+    let start_segment =
+        next_free_segment_id(&card.repo_dir, card.metadata.next_segment)?.max(stale_next);
+
+    // Rewrite all stored direct objects, all referenced chunks, and all
+    // manifests into fresh staged segments using the new data key while
+    // computing and verifying IDs with the preserved ID key.
+    let mut staging = PushStaging::new();
+    let mut new_objects: BTreeMap<String, RemoteObjectLoc> = BTreeMap::new();
+    let mut new_chunks: BTreeMap<String, RemoteObjectLoc> = BTreeMap::new();
+    let mut new_manifests: BTreeMap<String, BlobManifest> = BTreeMap::new();
+    let summary = {
+        let mut sink = SegmentSink::new(
+            &card.repo_dir,
+            &new_dek,
+            &card.id_key,
+            &repo_id,
+            &mut staging,
+            start_segment,
+        );
+        for (id, loc) in &card.metadata.objects {
+            let (kind, actual, data) = read_object_record(
+                &card.repo_dir,
+                &card.data_key,
+                &card.id_key,
+                &repo_id,
+                loc,
+                Some(id),
+            )?;
+            if actual != *id {
+                bail!("card object id mismatch for {id}");
+            }
+            if compute_object_id(&card.id_key, kind, &data) != *id {
+                bail!("card object hash mismatch for {id}");
+            }
+            let new_loc = sink.append_record(RecordKind::Object(kind), id, &data)?;
+            new_objects.insert(id.clone(), new_loc);
+        }
+        for (id, manifest) in &card.metadata.manifests {
+            let data = read_manifest_blob(
+                &card.repo_dir,
+                &card.data_key,
+                &card.id_key,
+                &repo_id,
+                &card.metadata,
+                id,
+                manifest,
+            )?;
+            if compute_object_id(&card.id_key, ObjectKind::Blob, &data) != *id {
+                bail!("card chunked blob hash mismatch for {id}");
+            }
+            for chunk_id in &manifest.chunks {
+                if new_chunks.contains_key(chunk_id) {
+                    continue;
+                }
+                let old_loc = card.metadata.chunks.get(chunk_id).ok_or_else(|| {
+                    anyhow!("chunked blob manifest {id} references missing chunk {chunk_id}")
+                })?;
+                let (actual, chunk) = read_chunk_record(
+                    &card.repo_dir,
+                    &card.data_key,
+                    &card.id_key,
+                    &repo_id,
+                    old_loc,
+                    Some(chunk_id),
+                )?;
+                if actual != *chunk_id {
+                    bail!("card chunk id mismatch for {chunk_id}");
+                }
+                let new_loc = sink.append_record(RecordKind::Chunk, chunk_id, &chunk)?;
+                new_chunks.insert(chunk_id.clone(), new_loc);
+            }
+            new_manifests.insert(id.clone(), manifest.clone());
+        }
+        sink.finish()?
+    };
+    staging.promote()?;
+
+    let new_metadata = CardMetadata {
+        format: FORMAT.to_string(),
+        kind: CARD_METADATA_KIND.to_string(),
+        repo_id: repo_id.clone(),
+        generation: 0,
+        branches: card.metadata.branches.clone(),
+        tags: card.metadata.tags.clone(),
+        deleted_branches: card.metadata.deleted_branches.clone(),
+        deleted_tags: card.metadata.deleted_tags.clone(),
+        pull_requests: card.metadata.pull_requests.clone(),
+        next_pull_request_id: card.metadata.next_pull_request_id,
+        objects: new_objects,
+        chunks: new_chunks,
+        manifests: new_manifests,
+        next_segment: summary.next_segment,
+        created_at: now_unix(),
+    };
+
+    // Snapshot every publication file so an in-process failure can restore the
+    // old envelope, superblocks and metadata paths. The staging guard remains
+    // armed and removes the new segments if publication does not complete.
+    let (new_log_rel, new_mirror_rel) = metadata_rel_path(new_generation);
+    let snapshot_paths = [
+        card.repo_dir.join(KEY_FILE_A),
+        card.repo_dir.join(KEY_FILE_B),
+        card.repo_dir.join(Slot::A.file_name()),
+        card.repo_dir.join(Slot::B.file_name()),
+        card.repo_dir.join(&new_log_rel),
+        card.repo_dir.join(&new_mirror_rel),
+    ];
+    let snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = snapshot_paths
+        .into_iter()
+        .map(|path| {
+            let old = fs::read(&path).ok();
+            (path, old)
+        })
+        .collect();
+
+    card.envelope = rotated_envelope;
+    card.data_key = new_dek;
+
+    let publish_result = (|| -> Result<u64> {
+        let generation = card.commit_metadata_inner(new_metadata, false)?;
+        if generation != new_generation {
+            bail!("key-rotation metadata generation mismatch");
+        }
+        card.envelope.write_copies(&card.repo_dir)?;
+        if KeyEnvelope::load(&card.repo_dir)? != card.envelope {
+            bail!("rotated key envelope read-back verification failed");
+        }
+        let (best, _) = superblock::load_best(&card.repo_dir, &card.data_key, &repo_id)
+            .context("verifying rotated superblocks")?;
+        if best.generation != generation {
+            bail!("rotated superblock generation mismatch");
+        }
+        let key = metadata_key(&card.data_key);
+        let log = read_metadata_copy(
+            &card.repo_dir,
+            &best.metadata_log,
+            &key,
+            &repo_id,
+            generation,
+        )?;
+        let mirror = read_metadata_copy(
+            &card.repo_dir,
+            &best.metadata_mirror,
+            &key,
+            &repo_id,
+            generation,
+        )?;
+        if log != card.metadata || mirror != card.metadata {
+            bail!("rotated metadata read-back verification failed");
+        }
+        for (id, loc) in &card.metadata.objects {
+            let (kind, actual, data) = read_object_record(
+                &card.repo_dir,
+                &card.data_key,
+                &card.id_key,
+                &repo_id,
+                loc,
+                Some(id),
+            )?;
+            if actual != *id || compute_object_id(&card.id_key, kind, &data) != *id {
+                bail!("rotated object verification failed for {id}");
+            }
+        }
+        for (chunk_id, loc) in &card.metadata.chunks {
+            let (actual, _chunk) = read_chunk_record(
+                &card.repo_dir,
+                &card.data_key,
+                &card.id_key,
+                &repo_id,
+                loc,
+                Some(chunk_id),
+            )?;
+            if actual != *chunk_id {
+                bail!("rotated chunk verification failed for {chunk_id}");
+            }
+        }
+        for (id, manifest) in &card.metadata.manifests {
+            let data = read_manifest_blob(
+                &card.repo_dir,
+                &card.data_key,
+                &card.id_key,
+                &repo_id,
+                &card.metadata,
+                id,
+                manifest,
+            )?;
+            if compute_object_id(&card.id_key, ObjectKind::Blob, &data) != *id {
+                bail!("rotated chunked blob verification failed for {id}");
+            }
+        }
+        Ok(generation)
+    })();
+
+    let generation = match publish_result {
+        Ok(generation) => generation,
+        Err(err) => {
+            for (path, old) in &snapshots {
+                restore_file_snapshot(path, old);
+            }
+            return Err(err);
+        }
+    };
+    staging.disarm();
+    let kept_metadata_generations = BTreeSet::from([generation]);
+    let (metadata_files_removed, segments_removed, trailing_partials_removed) =
+        cleanup_compacted_card(
+            &card.repo_dir,
+            &kept_metadata_generations,
+            &summary.created_segments,
+        )?;
+    card.persist_raw()?;
+
+    Ok(CardKeyRotationReport {
+        repository_id: repo_id,
+        generation,
+        objects_reencrypted: card.metadata.objects.len() + card.metadata.manifests.len(),
+        chunks_reencrypted: card.metadata.chunks.len(),
+        segments_written: summary.segments_written,
+        segments_removed,
+        metadata_files_removed,
+        stale_partials_removed: stale_removed + trailing_partials_removed,
+        device_slots_removed,
+        recovery_codes_removed,
+        enrollment_grants_removed,
     })
 }
 
@@ -2211,11 +2534,17 @@ pub fn check_card(
     };
     metadata.validate(&repo_id)?;
 
-    let id_k = id_key(&unlocked.data_key);
+    let id_k = store.envelope.object_id_key(&unlocked.data_key)?;
     let mut objects_checked = 0usize;
     for (id, loc) in &metadata.objects {
-        let (kind, actual_id, data) =
-            read_object_record(&store.repo_dir, &unlocked.data_key, &repo_id, loc, Some(id))?;
+        let (kind, actual_id, data) = read_object_record(
+            &store.repo_dir,
+            &unlocked.data_key,
+            &id_k,
+            &repo_id,
+            loc,
+            Some(id),
+        )?;
         if &actual_id != id {
             bail!("object id mismatch for {id}");
         }
@@ -2230,6 +2559,7 @@ pub fn check_card(
         let (actual_id, _chunk) = read_chunk_record(
             &store.repo_dir,
             &unlocked.data_key,
+            &id_k,
             &repo_id,
             loc,
             Some(chunk_id),
@@ -2243,6 +2573,7 @@ pub fn check_card(
         read_manifest_blob(
             &store.repo_dir,
             &unlocked.data_key,
+            &id_k,
             &repo_id,
             &metadata,
             id,
@@ -2282,6 +2613,7 @@ pub fn recover_card(
     let data_key = store.envelope.unlock(passphrase, totp_code, unix_seconds)?;
     let key = metadata_key(&data_key);
     let repo_id = store.envelope.repo_id.clone();
+    let id_k = store.envelope.object_id_key(&data_key)?;
     let previous_generation = superblock::load_best(&store.repo_dir, &data_key, &repo_id)
         .ok()
         .map(|(payload, _)| payload.generation);
@@ -2365,15 +2697,24 @@ pub fn recover_card(
         // generation.
         let mut ok = true;
         for (id, loc) in &candidate.meta.objects {
-            if read_object_record(&store.repo_dir, &data_key, &repo_id, loc, Some(id)).is_err() {
+            if read_object_record(&store.repo_dir, &data_key, &id_k, &repo_id, loc, Some(id))
+                .is_err()
+            {
                 ok = false;
                 break;
             }
         }
         if ok {
             for (chunk_id, loc) in &candidate.meta.chunks {
-                if read_chunk_record(&store.repo_dir, &data_key, &repo_id, loc, Some(chunk_id))
-                    .is_err()
+                if read_chunk_record(
+                    &store.repo_dir,
+                    &data_key,
+                    &id_k,
+                    &repo_id,
+                    loc,
+                    Some(chunk_id),
+                )
+                .is_err()
                 {
                     ok = false;
                     break;
@@ -2385,6 +2726,7 @@ pub fn recover_card(
                 if read_manifest_blob(
                     &store.repo_dir,
                     &data_key,
+                    &id_k,
                     &repo_id,
                     &candidate.meta,
                     id,

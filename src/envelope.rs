@@ -85,6 +85,12 @@ pub struct KeyEnvelope {
     pub wrapped_key: Sealed,
     pub totp_required: bool,
     pub totp_sealed: Sealed,
+    /// When present, the stable object-ID key sealed under the current data
+    /// key. Legacy envelopes omit it and derive the object-ID key from the
+    /// data key. Data-key rotation sets this so object, chunk and manifest
+    /// IDs stay unchanged while the data key and at-rest encryption change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_key_sealed: Option<Sealed>,
     pub created_at: u64,
     /// Additional per-device wrapped copies of the data key. Empty for
     /// envelopes created before device enrollment existed.
@@ -132,6 +138,10 @@ fn enrollment_aad(repo_id: &str, grant_id: &str, kdf: &KdfConfig) -> Vec<u8> {
 
 fn totp_aad(repo_id: &str) -> Vec<u8> {
     format!("{FORMAT}|totp-secret|{repo_id}").into_bytes()
+}
+
+fn id_key_aad(repo_id: &str) -> Vec<u8> {
+    format!("{FORMAT}|{ENVELOPE_KIND}|{repo_id}|object-id-key").into_bytes()
 }
 
 fn parse_code(code: &str, prefix: &[&str], id_len: usize) -> Result<(String, String)> {
@@ -196,6 +206,7 @@ impl KeyEnvelope {
                 wrapped_key,
                 totp_required: true,
                 totp_sealed,
+                id_key_sealed: None,
                 created_at,
                 device_slots: Vec::new(),
                 recovery_codes: Vec::new(),
@@ -307,6 +318,77 @@ impl KeyEnvelope {
             bail!("stored TOTP secret has wrong length");
         }
         Ok(secret)
+    }
+
+    /// Return the stable key used for object, chunk and manifest IDs. Rotated
+    /// envelopes carry `id_key_sealed`; legacy envelopes derive the ID key
+    /// from the data key.
+    pub fn object_id_key(&self, dek: &[u8; KEY_LEN]) -> Result<Zeroizing<[u8; 32]>> {
+        match &self.id_key_sealed {
+            Some(sealed) => {
+                let plaintext = Zeroizing::new(
+                    open_bytes(dek, sealed, &id_key_aad(&self.repo_id))
+                        .context("authenticating repository object-id key")?,
+                );
+                if plaintext.len() != 32 {
+                    bail!("stored repository object-id key has wrong length");
+                }
+                let mut key = Zeroizing::new([0u8; 32]);
+                key.copy_from_slice(&plaintext);
+                Ok(key)
+            }
+            None => Ok(subkey(dek, "frage/object-id/v1")),
+        }
+    }
+
+    /// Rotate the repository data key: generate a fresh data key, rewrap it
+    /// under `new_passphrase` with `new_kdf`, preserve the TOTP secret and
+    /// carry the current stable object-ID key into the new envelope. Device
+    /// slots, recovery codes and enrollment grants cannot be rewrapped without
+    /// their secrets, so they are cleared and become invalid.
+    pub fn rotate_data_key(
+        &self,
+        old_dek: &[u8; KEY_LEN],
+        new_passphrase: &str,
+        new_kdf: KdfConfig,
+    ) -> Result<(Self, Zeroizing<[u8; KEY_LEN]>)> {
+        self.validate()?;
+        let id_key = self.object_id_key(old_dek)?;
+        let totp_secret = self.decrypt_totp_secret(old_dek)?;
+        let kek = derive_key(new_passphrase, &new_kdf)?;
+        let new_dek = Zeroizing::new(crate::util::random_bytes::<KEY_LEN>());
+        let wrapped_key = wrap_data_key(
+            &new_dek,
+            &kek,
+            &key_aad(&self.repo_id, &new_kdf, self.totp_required),
+        )?;
+        let id_key_sealed = Some(seal_bytes(
+            &new_dek,
+            &id_key[..],
+            &id_key_aad(&self.repo_id),
+        )?);
+        let totp_key = subkey(&new_dek, "frage/totp-secret/v1");
+        let totp_sealed = seal_bytes(&totp_key, &totp_secret, &totp_aad(&self.repo_id))?;
+        let updated = Self {
+            format: FORMAT.to_string(),
+            kind: ENVELOPE_KIND.to_string(),
+            repo_id: self.repo_id.clone(),
+            kdf_algorithm: "argon2id".to_string(),
+            kdf: new_kdf,
+            wrapped_key,
+            totp_required: self.totp_required,
+            totp_sealed,
+            id_key_sealed,
+            created_at: self.created_at,
+            device_slots: Vec::new(),
+            recovery_codes: Vec::new(),
+            enrollment_grants: Vec::new(),
+        };
+        updated.validate()?;
+        if updated.object_id_key(&new_dek)? != id_key {
+            bail!("rotated key envelope did not preserve the object-id key");
+        }
+        Ok((updated, new_dek))
     }
 
     /// Rewrap the same data key under a new primary passphrase and fresh KDF
@@ -758,6 +840,49 @@ mod tests {
         assert!(revoked
             .unlock("primary-passphrase", &code, now + 20)
             .is_ok());
+    }
+
+    #[test]
+    fn data_key_rotation_preserves_id_key_and_totp_and_clears_slots() {
+        let secret = crate::totp::generate_secret();
+        let now = 1_700_000_000u64;
+        let (env, dek) =
+            KeyEnvelope::create("repo1", "primary-passphrase", &secret[..], test_kdf(), now)
+                .unwrap();
+        let (env, codes) = env.with_new_recovery_codes(&dek, now, test_kdf, 2).unwrap();
+        let (env, _slot) = env
+            .with_device_slot(&dek, "laptop", "device-passphrase", now, test_kdf())
+            .unwrap();
+        let (env, _invite) = env
+            .with_enrollment_grant(&dek, now, "pending", 60, test_kdf)
+            .unwrap();
+        let old_id_key = env.object_id_key(&dek).unwrap();
+        assert!(env.id_key_sealed.is_none());
+
+        let (rotated, new_dek) = env
+            .rotate_data_key(&dek, "rotated-passphrase", test_kdf())
+            .unwrap();
+        assert_ne!(*new_dek, *dek);
+        assert!(rotated.id_key_sealed.is_some());
+        assert_eq!(*rotated.object_id_key(&new_dek).unwrap(), *old_id_key);
+        assert_eq!(*rotated.decrypt_totp_secret(&new_dek).unwrap(), secret[..]);
+        assert!(rotated.device_slots.is_empty());
+        assert!(rotated.recovery_codes.is_empty());
+        assert!(rotated.enrollment_grants.is_empty());
+        let code = crate::totp::code_at(&secret[..], now + 5).unwrap();
+        assert!(rotated
+            .unlock("primary-passphrase", &code, now + 5)
+            .is_err());
+        assert!(rotated.unlock("device-passphrase", &code, now + 5).is_err());
+        assert_eq!(
+            *rotated
+                .unlock("rotated-passphrase", &code, now + 5)
+                .unwrap(),
+            *new_dek
+        );
+        assert!(rotated
+            .unlock_with_recovery_code(&codes[0], now + 5)
+            .is_err());
     }
 
     #[test]

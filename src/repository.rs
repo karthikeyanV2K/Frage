@@ -264,6 +264,19 @@ fn state_aad(repo_id: &str) -> Vec<u8> {
     format!("{FORMAT}|local-state|{repo_id}").into_bytes()
 }
 
+fn encode_state_file(state: &RepoState, data_key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
+    let plaintext = serde_json::to_vec(state).context("encoding local state")?;
+    let key = state_key(data_key);
+    let sealed = seal_bytes(&key, &plaintext, &state_aad(&state.repo_id))?;
+    let file = LocalStateFile {
+        format: FORMAT.to_string(),
+        kind: "local-state".to_string(),
+        repo_id: state.repo_id.clone(),
+        sealed,
+    };
+    serde_json::to_vec_pretty(&file).context("encoding local state file")
+}
+
 pub struct Repository {
     pub root: PathBuf,
     pub meta_dir: PathBuf,
@@ -518,7 +531,7 @@ impl Repository {
         let meta_dir = root.join(LOCAL_DIR_NAME);
         fs::create_dir_all(meta_dir.join(OBJECTS_DIR_NAME))?;
         let object_key = subkey(&data_key, "frage/object/v1");
-        let id_key = subkey(&data_key, "frage/object-id/v1");
+        let id_key = envelope.object_id_key(&data_key)?;
         Ok(Self {
             root: root.to_path_buf(),
             meta_dir,
@@ -531,17 +544,157 @@ impl Repository {
     }
 
     pub fn save_state(&self) -> Result<()> {
-        let plaintext = serde_json::to_vec(&self.state).context("encoding local state")?;
-        let key = state_key(&self.data_key);
-        let sealed = seal_bytes(&key, &plaintext, &state_aad(&self.state.repo_id))?;
-        let file = LocalStateFile {
-            format: FORMAT.to_string(),
-            kind: "local-state".to_string(),
-            repo_id: self.state.repo_id.clone(),
-            sealed,
-        };
-        let bytes = serde_json::to_vec_pretty(&file).context("encoding local state file")?;
+        let bytes = encode_state_file(&self.state, &self.data_key)?;
         write_file_durable(&self.meta_dir.join(STATE_FILE_NAME), &bytes)
+    }
+
+    /// Rotate the local repository data key and re-encrypt every local object
+    /// and the encrypted state under the new key. Object IDs, refs, index and
+    /// pending-operation state stay valid because the stable object-ID key is
+    /// preserved. Recovery codes, device slots and enrollment grants are
+    /// cleared; the TOTP secret is preserved.
+    pub fn rotate_data_key(
+        &mut self,
+        new_passphrase: &str,
+        new_kdf: KdfConfig,
+    ) -> Result<LocalKeyRotationReport> {
+        let repo_id = self.state.repo_id.clone();
+        if self.envelope.repo_id != repo_id {
+            bail!("local key envelope belongs to a different repository");
+        }
+        let device_slots_removed = self.envelope.device_slots.len();
+        let recovery_codes_removed = self.envelope.recovery_codes.len();
+        let enrollment_grants_removed = self.envelope.enrollment_grants.len();
+
+        let (new_envelope, new_dek) =
+            self.envelope
+                .rotate_data_key(&self.data_key, new_passphrase, new_kdf)?;
+        let retained_id_key = self.envelope.object_id_key(&self.data_key)?;
+        let new_id_key = new_envelope.object_id_key(&new_dek)?;
+        if *new_id_key != *retained_id_key {
+            bail!("rotated local envelope did not preserve the object-id key");
+        }
+        let new_object_key = subkey(&new_dek, "frage/object/v1");
+
+        let staging = self.root.join(format!(".frage-rotate-{}", random_hex(8)));
+        let backup = self.root.join(format!(".frage-backup-{}", random_hex(8)));
+        let staged_objects_root = staging.join(OBJECTS_DIR_NAME);
+        let object_ids = self.list_object_ids()?;
+
+        let build_result = (|| -> Result<()> {
+            fs::create_dir_all(&staged_objects_root)
+                .with_context(|| format!("creating {}", staged_objects_root.display()))?;
+            for id in &object_ids {
+                let (kind, data) = self.read_object(id)?;
+                let mut plaintext = Vec::with_capacity(1 + data.len());
+                plaintext.push(kind.marker());
+                plaintext.extend_from_slice(&data);
+                let sealed = seal_bytes(&new_object_key, &plaintext, &self.object_aad(id))?;
+                let file = ObjectFile {
+                    format: FORMAT.to_string(),
+                    kind: "object".to_string(),
+                    id: id.clone(),
+                    sealed,
+                };
+                let bytes = serde_json::to_vec_pretty(&file)
+                    .context("encoding re-encrypted object file")?;
+                let prefix = id.get(..2).unwrap_or("00");
+                let path = staged_objects_root.join(prefix).join(format!("{id}.FRAGE"));
+                write_file_durable(&path, &bytes)?;
+            }
+
+            let state_bytes = encode_state_file(&self.state, &new_dek)?;
+            write_file_durable(&staging.join(STATE_FILE_NAME), &state_bytes)?;
+            new_envelope.write_copies(&staging)?;
+
+            // Verify the complete staged metadata directory by reading every
+            // file back with the new keys before touching the live directory.
+            let reloaded_envelope = KeyEnvelope::load(&staging)?;
+            if reloaded_envelope != new_envelope {
+                bail!("staged key envelope read-back verification failed");
+            }
+            let reloaded_state = load_state(&staging, &new_dek)?;
+            if reloaded_state != self.state {
+                bail!("staged local state read-back verification failed");
+            }
+            for id in &object_ids {
+                let prefix = id.get(..2).unwrap_or("00");
+                let path = staged_objects_root.join(prefix).join(format!("{id}.FRAGE"));
+                let bytes = read_file(&path)?;
+                let file: ObjectFile = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("decoding re-encrypted object {id}"))?;
+                if file.format != FORMAT || file.kind != "object" || file.id != *id {
+                    bail!("invalid re-encrypted object header for {id}");
+                }
+                let plaintext = open_bytes(&new_object_key, &file.sealed, &self.object_aad(id))
+                    .with_context(|| format!("verifying re-encrypted object {id}"))?;
+                if plaintext.is_empty() {
+                    bail!("empty re-encrypted object payload for {id}");
+                }
+                let kind = ObjectKind::from_marker(plaintext[0])?;
+                let data = &plaintext[1..];
+                let computed = {
+                    let mut hasher = blake3::Hasher::new_keyed(&new_id_key);
+                    hasher.update(&[kind.marker()]);
+                    hasher.update(data);
+                    let hash = hasher.finalize();
+                    hex(&hash.as_bytes()[..20])
+                };
+                if computed != *id {
+                    bail!("re-encrypted object {id} failed id verification");
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_result {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+
+        if let Err(err) = fs::rename(&self.meta_dir, &backup) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err).with_context(|| {
+                format!(
+                    "moving current metadata directory {} aside for rotation",
+                    self.meta_dir.display()
+                )
+            });
+        }
+        if let Err(err) = fs::rename(&staging, &self.meta_dir) {
+            let _ = fs::rename(&backup, &self.meta_dir);
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err).with_context(|| {
+                format!(
+                    "installing re-encrypted metadata directory {}",
+                    self.meta_dir.display()
+                )
+            });
+        }
+
+        self.envelope = new_envelope;
+        self.data_key = new_dek;
+        self.object_key = new_object_key;
+        self.id_key = retained_id_key;
+
+        // Old encrypted material must not remain in a backup directory after
+        // the new metadata is installed.
+        if let Err(err) = fs::remove_dir_all(&backup) {
+            return Err(err).with_context(|| {
+                format!(
+                    "local key rotation completed, but removing old metadata backup {} failed",
+                    backup.display()
+                )
+            });
+        }
+
+        Ok(LocalKeyRotationReport {
+            repo_id,
+            objects_reencrypted: object_ids.len(),
+            device_slots_removed,
+            recovery_codes_removed,
+            enrollment_grants_removed,
+        })
     }
 
     pub fn head_commit(&self) -> Option<String> {
@@ -2383,6 +2536,15 @@ pub struct LocalCompactReport {
     pub objects_before: usize,
     pub objects_kept: usize,
     pub objects_removed: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalKeyRotationReport {
+    pub repo_id: String,
+    pub objects_reencrypted: usize,
+    pub device_slots_removed: usize,
+    pub recovery_codes_removed: usize,
+    pub enrollment_grants_removed: usize,
 }
 
 fn merge_entry_maps(
