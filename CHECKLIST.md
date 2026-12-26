@@ -91,20 +91,27 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Content chunk deduplication (fixed 64 KiB chunks for blobs >= 64 KiB, content-addressed chunk IDs, blob manifests, dedup on push/compaction, chunk-aware check/recover)
 - [x] Tamper/chunk recovery tests: tampered chunk rejected and `recover` falls back to previous generation; compaction prunes unreachable manifests and chunks shared by live blobs are kept
 - [x] Interactive merge/rebase tests: conflict marker format (`HEAD`/`=======`/`source branch or commit`), persisted encrypted pending state across reopen, blocking of commit/branch/merge/rebase/pull/push while pending, unstaged and unresolved guards on `--continue`, modify/delete resolution by deletion, `--abort` restoring target/original trees, binary conflicts keeping ours bytes with explicit staging still required, non-checked-out target merge remaining atomic, and multi-commit rebase conflict/continue/abort with linear rewritten history
-- [x] Documented limits: content 1x, metadata 2x, fixed-size chunk boundaries, TOTP second factor, raw mode is a whole-file container without physical block-device I/O, rotation clears credential slots and local/card keys rotate separately (separate envelopes, local clones keep old local keys, web push uses local key), in-process rollback/no crash journal, revocation cannot erase local copies, whole-file text-only conflict markers/binary ours fallback, pending state local-only, no independent audit
+- [x] Documented limits: content 1x, metadata 2x, fixed-size chunk boundaries, TOTP second factor, raw mode is a whole-file container (sidecar lock/journal/backup, still whole-image rewrite and no framing salvage), block containers reject tamper/index corruption without automatic salvage and preallocation length depends on host FS allocation, explicit device mode is best-effort with image-backed tests only and no destructive physical validation, rotation clears credential slots and local/card keys rotate separately (separate envelopes, local clones keep old local keys, web push uses local key), in-process rollback/no full multi-file crash journal, cooperative only sidecar locks, revocation cannot erase local copies, whole-file text-only conflict markers/binary ours fallback, pending state local-only, no independent audit
 
-## 6. Raw mode
+## 6. Storage modes
 
-- [x] Raw-mode backend implemented and safely tested (single-image container: validated extraction to private temp dir, atomic image replace on successful mutation, rejects directories/devices/existing targets, round-trip + full sync/compact/recover tests)
-- [x] Raw-mode refuses unsafe targets cleanly rather than risking a mounted directory or device
+- [x] Option A — file mode on mounted card remains the default; real FAT32 `F:` non-destructive validation (see section 7)
+- [x] Option B — hardened raw mode: sidecar `.FRAGE.lock`, durable export journal, `.bak` previous image until verified promotion, read-back verification, deterministic interrupted-export rollback/completion, stale temp cleanup; refuses directories/devices/existing targets; round-trip + full sync/compact/recover + journal/lock unit tests
+- [x] Option C — seekable fixed-block container v2 (`FRAGEBLK1`): 4096-byte blocks, dual checksummed/authenticated superblocks, encrypted/authenticated index and data blocks with UUID/block-ID AAD, write-ahead journal replay/rollback, unchanged/freed block reuse, growing mode, full sync/compact/recover, tamper/wrong-key refusal, block-container key rotation; unit/integration tests
+- [x] Option D — explicit physical block-device backend: `--mode device --preallocate-mib N`, Windows whole-disk `PhysicalDriveN` (`N>0`) / Unix `/dev/` block devices only, refuses `PhysicalDrive0`/mounted volumes/filesystems/unknown geometry/existing `FRAGEBLK1`/non-blank data without `--force-claim`, exact typed token `FRAGE-DEVICE <path> <size> <fingerprint>` via prompt/`--confirm-device`/`FRAGE_DEVICE_CONFIRM`, sidecar device lock; refusal/validation/confirmation unit + CLI tests only (no destructive physical tests)
+- [x] Option E — preallocated/fixed-capacity block containers (`--mode block --preallocate-mib N`) with capacity rejection preserving the previous generation, plus auto-growing sparse-length mode without preallocation
+- [x] Cooperative cross-process sidecar locks (`src/lock.rs`) for file/raw/block/device targets: reentrant same-thread acquisition, cross-thread conflict, stale-lock reclaim, configurable timeout/stale window, unreadable lock handling; unit tests
+- [ ] Remaining storage roadmap items: automatic block/index salvage scan, format migration tooling between modes, large-container performance tests, manual/destructive hardware validation plan, partition/volume selection helpers (future milestones)
+- [ ] Git-like interactive `frage shell` terminal REPL (still planned, not implemented)
 
 ## 7. Verification
 
 - [x] Tests for crypto, TOTP, session, objects, trees, merge (unit tests for TOTP/session/web transport + integration tests for crypto/object/tree/merge paths)
-- [x] Integration tests for local workflow (including linear rebase, interactive merge/rebase conflict resolution and local key rotation), clone, push, pull, PR, recovery, divergence, corruption fallback, card/raw key rotation and web UI
-- [x] `cargo test` passes (20 library unit tests + 7 foundation + 33 workflow + 3 web + 6 CLI end-to-end = 69 tests)
-- [x] `cargo clippy --all-targets` clean
-- [x] README updated with working command reference, storage/data model, security notes and limitations
+- [x] Integration tests for local workflow (including linear rebase, interactive merge/rebase conflict resolution and local key rotation), clone, push, pull, PR, recovery, divergence, corruption fallback, card/raw key rotation, block-container sync/rotation/capacity, device refusal guards and web UI
+- [x] `cargo test` passes (38 library unit tests + 7 foundation + 37 workflow + 3 web + 7 CLI end-to-end = 92 tests)
+- [x] `cargo clippy --all-targets -- -D warnings` clean
+- [x] `cargo fmt --all -- --check` and `git diff --check` clean
+- [x] README updated with working command reference, storage/data model, storage modes, security notes and limitations
 - [x] Real removable FAT32 `F:` card non-destructive file-mode validation: dedicated test repo formatted/initialized, `check`, two clones, commits/branch/PR/chunked blob, `push`, `pull`, `compact`, `recover`, `rotate-key` with new passphrase, old-passphrase rejection, post-rotation clone/check and cleanup (only pre-existing `System Volume Information` remained on `F:`; no raw writes)
 
 ## 8. Deferred (not in v0.1 checklist)
@@ -120,4 +127,4 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Full data-key rotation / re-encryption of existing card and local data
 - [x] Content chunk deduplication (64 KiB fixed chunks, manifests, chunk-aware sync/check/recover/compaction)
 - [x] Interactive merge/rebase conflict resolution (`--continue`/`--abort`, markers, persisted pending state)
-- [x] Future completion/hardening roadmap documented in [ROADMAP.md](ROADMAP.md): gap register with priorities and acceptance criteria, custom seekable container v2 / safe physical device mode design options, interactive Git-like `frage shell` terminal REPL plan, fuzzing/independent audit prep, locking/journaling, web hardening, migration tooling and CI/SBOM plan
+- [x] Future completion/hardening roadmap documented in [ROADMAP.md](ROADMAP.md): gap register with priorities and acceptance criteria, storage options A–E baseline implementation status and remaining gaps, interactive Git-like `frage shell` terminal REPL plan, fuzzing/independent audit prep, locking/journaling, web hardening, migration tooling and CI/SBOM plan

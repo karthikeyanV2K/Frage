@@ -4,7 +4,9 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use zeroize::Zeroizing;
 
+use crate::block::{BlockContainer, BlockContainerInfo};
 use crate::crypto::{KdfConfig, KEY_LEN};
+use crate::device;
 use crate::envelope::KeyEnvelope;
 use crate::raw::RawImage;
 use crate::superblock::{self, Slot, SuperblockPayload};
@@ -23,13 +25,15 @@ pub type ClaimedDevice = (
 );
 
 /// A Frage card repository. In file mode `repo_dir` is the on-card `FRAGE/`
-/// directory; in raw-image mode it is a temporary extracted working tree and
-/// `raw` binds it back to the single image file.
+/// directory; in raw-image, seekable block-container or explicit device mode
+/// it is a temporary extracted working tree and `raw`/`block` binds it back to
+/// the single container file or device.
 #[derive(Clone, Debug)]
 pub struct CardStore {
     pub repo_dir: PathBuf,
     pub envelope: KeyEnvelope,
     pub(crate) raw: Option<Arc<RawImage>>,
+    pub(crate) block: Option<Arc<BlockContainer>>,
 }
 
 /// A card store plus the decrypted in-memory data key and current superblock.
@@ -64,11 +68,12 @@ impl CardStore {
                 );
             }
         }
-        let envelope = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
+        let (envelope, _dek) = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
         Ok(Self {
             repo_dir,
             envelope,
             raw: None,
+            block: None,
         })
     }
 
@@ -83,12 +88,66 @@ impl CardStore {
     ) -> Result<Self> {
         let raw = RawImage::create_staging(image_path)?;
         let repo_dir = raw.work_dir().to_path_buf();
-        let envelope = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
+        let (envelope, _dek) = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
         raw.export()?;
         Ok(Self {
             repo_dir,
             envelope,
             raw: Some(raw),
+            block: None,
+        })
+    }
+
+    /// Initialize a new seekable fixed-block container (`FRAGEBLK1`). When
+    /// `preallocate_mib` is set, the container has a fixed capacity and is
+    /// preallocated to that size on disk.
+    pub fn initialize_block(
+        image_path: &Path,
+        preallocate_mib: Option<u64>,
+        passphrase: &str,
+        totp_secret: &[u8],
+        kdf: KdfConfig,
+    ) -> Result<Self> {
+        let block = BlockContainer::create_staging(image_path, preallocate_mib)?;
+        let repo_dir = block.work_dir().to_path_buf();
+        let (envelope, dek) = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
+        block.publish_initial(&dek, &envelope.repo_id)?;
+        Ok(Self {
+            repo_dir,
+            envelope,
+            raw: None,
+            block: Some(block),
+        })
+    }
+
+    /// Initialize a new block container on an explicitly confirmed physical
+    /// device. This function refuses non-device paths, OS/boot disks, mounted
+    /// volumes, unknown geometry and missing/mismatched confirmation tokens.
+    pub fn initialize_device<F>(
+        device_path: &Path,
+        capacity_mib: u64,
+        force_claim: bool,
+        passphrase: &str,
+        totp_secret: &[u8],
+        kdf: KdfConfig,
+        confirm_token: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&crate::device::DeviceInfo) -> Result<String>,
+    {
+        let info = device::inspect_device(device_path)?;
+        let token = confirm_token(&info)?;
+        let info =
+            device::authorize_new_container(device_path, capacity_mib, Some(&token), force_claim)?;
+        let block = BlockContainer::create_staging_device(&info.path, capacity_mib, force_claim)?;
+        let repo_dir = block.work_dir().to_path_buf();
+        let (envelope, dek) = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
+        block.publish_initial(&dek, &envelope.repo_id)?;
+        Ok(Self {
+            repo_dir,
+            envelope,
+            raw: None,
+            block: Some(block),
         })
     }
 
@@ -97,7 +156,7 @@ impl CardStore {
         passphrase: &str,
         totp_secret: &[u8],
         kdf: KdfConfig,
-    ) -> Result<KeyEnvelope> {
+    ) -> Result<(KeyEnvelope, Zeroizing<[u8; KEY_LEN]>)> {
         std::fs::create_dir_all(repo_dir)
             .with_context(|| format!("creating {}", repo_dir.display()))?;
 
@@ -124,13 +183,36 @@ impl CardStore {
         let superblock = SuperblockPayload::initial(&repo_id, created_at);
         superblock::write_slot(repo_dir, Slot::A, &dek, &superblock)?;
         superblock::write_slot(repo_dir, Slot::B, &dek, &superblock)?;
-        Ok(envelope)
+        Ok((envelope, dek))
     }
 
-    /// Open an existing file-mode card repository or raw-image card. Does not
-    /// unlock it.
+    /// Open an existing file-mode card repository, raw-image card, block
+    /// container or explicitly confirmed device. Does not unlock it.
     pub fn open(card_path: &Path) -> Result<Self> {
+        if device::is_device_path(card_path) {
+            let info = device::authorize_device(card_path, None)?;
+            let block = BlockContainer::open_existing_device(&info.path)?;
+            let repo_dir = block.work_dir().to_path_buf();
+            let envelope = KeyEnvelope::load(&repo_dir)?;
+            return Ok(Self {
+                repo_dir,
+                envelope,
+                raw: None,
+                block: Some(block),
+            });
+        }
         if card_path.is_file() {
+            if BlockContainer::has_magic(card_path)? {
+                let block = BlockContainer::open_existing(card_path)?;
+                let repo_dir = block.work_dir().to_path_buf();
+                let envelope = KeyEnvelope::load(&repo_dir)?;
+                return Ok(Self {
+                    repo_dir,
+                    envelope,
+                    raw: None,
+                    block: Some(block),
+                });
+            }
             let raw = RawImage::open_existing(card_path)?;
             let repo_dir = raw.work_dir().to_path_buf();
             let envelope = KeyEnvelope::load(&repo_dir)?;
@@ -138,6 +220,7 @@ impl CardStore {
                 repo_dir,
                 envelope,
                 raw: Some(raw),
+                block: None,
             });
         }
         let repo_dir = resolve_repo_dir(card_path)?;
@@ -146,6 +229,7 @@ impl CardStore {
             repo_dir,
             envelope,
             raw: None,
+            block: None,
         })
     }
 
@@ -154,15 +238,43 @@ impl CardStore {
         self.raw.is_some()
     }
 
+    /// Whether this card is backed by a seekable fixed-block container
+    /// (including the explicit physical-device backend).
+    pub fn is_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    /// Whether this block container is on an explicitly confirmed physical
+    /// device rather than a regular file.
+    pub fn is_device(&self) -> bool {
+        self.block
+            .as_ref()
+            .map(|block| block.is_device())
+            .unwrap_or(false)
+    }
+
     /// The raw image file path, when this is a raw-image card.
     pub fn raw_image_path(&self) -> Option<&Path> {
         self.raw.as_ref().map(|raw| raw.image_path())
     }
 
-    /// Publish pending working-tree mutations to the raw image, if any.
-    pub(crate) fn persist(&self) -> Result<()> {
+    /// The block container file or device path, when this is a block card.
+    pub fn block_container_path(&self) -> Option<&Path> {
+        self.block.as_ref().map(|block| block.path())
+    }
+
+    /// Information about the unlocked block container state.
+    pub fn block_info(&self) -> Option<Result<BlockContainerInfo>> {
+        self.block.as_ref().map(|block| block.info())
+    }
+
+    /// Publish pending working-tree mutations to the backing store, if any.
+    pub(crate) fn persist(&self, data_key: &[u8; KEY_LEN]) -> Result<()> {
         if let Some(raw) = &self.raw {
             raw.export()?;
+        }
+        if let Some(block) = &self.block {
+            block.persist(data_key, &self.envelope.repo_id)?;
         }
         Ok(())
     }
@@ -192,6 +304,9 @@ impl CardStore {
     }
 
     fn unlocked_with_data_key(&self, data_key: Zeroizing<[u8; KEY_LEN]>) -> Result<UnlockedCard> {
+        if let Some(block) = &self.block {
+            block.unpack_with_key(&data_key, &self.envelope.repo_id)?;
+        }
         let (superblock, superblock_slot) =
             superblock::load_best(&self.repo_dir, &data_key, &self.envelope.repo_id)?;
         Ok(UnlockedCard {
@@ -203,8 +318,15 @@ impl CardStore {
     }
 
     /// Replace the key envelope on the card (both copies) after verifying it
-    /// reads back identically.
-    pub fn write_envelope(&mut self, envelope: KeyEnvelope) -> Result<()> {
+    /// reads back identically, then publish the backing store mutation.
+    pub fn write_envelope(
+        &mut self,
+        envelope: KeyEnvelope,
+        data_key: &[u8; KEY_LEN],
+    ) -> Result<()> {
+        if let Some(block) = &self.block {
+            block.unpack_with_key(data_key, &self.envelope.repo_id)?;
+        }
         envelope.validate()?;
         if envelope.repo_id != self.envelope.repo_id {
             bail!("refusing to replace key envelope with one for a different repository");
@@ -214,7 +336,7 @@ impl CardStore {
         if reloaded != envelope {
             bail!("key envelope read-back verification failed");
         }
-        self.persist()?;
+        self.persist(data_key)?;
         self.envelope = envelope;
         Ok(())
     }
@@ -239,7 +361,7 @@ impl CardStore {
             make_kdf,
             count,
         )?;
-        self.write_envelope(updated)?;
+        self.write_envelope(updated, &unlocked.data_key)?;
         Ok(codes)
     }
 
@@ -253,6 +375,9 @@ impl CardStore {
         unix_seconds: u64,
         new_kdf: KdfConfig,
     ) -> Result<()> {
+        let data_key = self
+            .envelope
+            .unlock(old_passphrase, totp_code, unix_seconds)?;
         let updated = self.envelope.change_passphrase(
             old_passphrase,
             totp_code,
@@ -260,7 +385,7 @@ impl CardStore {
             unix_seconds,
             new_kdf,
         )?;
-        self.write_envelope(updated)
+        self.write_envelope(updated, &data_key)
     }
 
     /// Reset the primary passphrase using a recovery code. The TOTP code is
@@ -279,7 +404,7 @@ impl CardStore {
         let updated =
             self.envelope
                 .reset_passphrase_with_data_key(&data_key, new_passphrase, new_kdf)?;
-        self.write_envelope(updated)
+        self.write_envelope(updated, &data_key)
     }
 
     /// Create a short-lived one-time device enrollment invite in the card key
@@ -305,7 +430,7 @@ impl CardStore {
             ttl_seconds,
             make_kdf,
         )?;
-        self.write_envelope(updated)?;
+        self.write_envelope(updated, &unlocked.data_key)?;
         Ok(invite)
     }
 
@@ -325,7 +450,7 @@ impl CardStore {
             device_kdf,
             unix_seconds,
         )?;
-        self.write_envelope(updated)?;
+        self.write_envelope(updated, &data_key)?;
         Ok((data_key, totp_secret, slot))
     }
 
@@ -340,9 +465,8 @@ impl CardStore {
         unix_seconds: u64,
     ) -> Result<()> {
         let unlocked = self.unlock(passphrase, totp_code, unix_seconds)?;
-        drop(unlocked);
         let updated = self.envelope.without_device_slot(slot_id)?;
-        self.write_envelope(updated)
+        self.write_envelope(updated, &unlocked.data_key)
     }
 }
 

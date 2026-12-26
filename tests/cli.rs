@@ -482,6 +482,7 @@ fn run_frage(
         .args(args)
         .env("FRAGE_STATE_DIR", state)
         .env_remove("FRAGE_NEW_PASSPHRASE")
+        .env_remove("FRAGE_DEVICE_CONFIRM")
         .stdin(Stdio::null());
     for (key, value) in envs {
         command.env(key, value);
@@ -787,4 +788,135 @@ fn cli_rotate_key_local_and_card() {
         fs::read_to_string(fresh.path.join("card.txt")).unwrap(),
         "card data\n"
     );
+}
+
+#[test]
+fn cli_format_validation_and_device_guards() {
+    let root = TempDir::new("cli-format");
+    let state = TempDir::new("cli-format-state");
+    let container = root.path.join("card.FRAGE.blk");
+    let container_s = container.to_str().unwrap().to_string();
+    let plain = root.path.join("plain.txt");
+    fs::write(&plain, b"not a device").unwrap();
+    let plain_s = plain.to_str().unwrap().to_string();
+
+    // Flag/mode validation happens before any credentials are requested.
+    let (ok, _, stderr) = run_frage(
+        &["format", &container_s, "--mode", "invalid"],
+        &[],
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(
+        stderr.contains("unsupported storage mode"),
+        "stderr: {stderr}"
+    );
+
+    let (ok, _, stderr) = run_frage(
+        &["format", &container_s, "--mode", "device"],
+        &[],
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(stderr.contains("--preallocate-mib"), "stderr: {stderr}");
+
+    let (ok, _, stderr) = run_frage(
+        &["format", &container_s, "--mode", "block", "--force-claim"],
+        &[],
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(
+        stderr.contains("only valid with --mode device"),
+        "stderr: {stderr}"
+    );
+
+    let (ok, _, stderr) = run_frage(
+        &[
+            "format",
+            &container_s,
+            "--mode",
+            "raw",
+            "--preallocate-mib",
+            "4",
+        ],
+        &[],
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(
+        stderr.contains("only valid with --mode block or --mode device"),
+        "stderr: {stderr}"
+    );
+
+    // A regular file is never accepted as a physical device target, and the
+    // refusal happens before passphrase/TOTP prompts or any writes.
+    let (ok, _, stderr) = run_frage(
+        &[
+            "format",
+            &plain_s,
+            "--mode",
+            "device",
+            "--preallocate-mib",
+            "4",
+        ],
+        &[],
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(stderr.contains("refusing"), "stderr: {stderr}");
+    assert_eq!(fs::read(&plain).unwrap(), b"not a device");
+
+    #[cfg(windows)]
+    {
+        let (ok, _, stderr) = run_frage(
+            &[
+                "format",
+                r"\\.\PhysicalDrive0",
+                "--mode",
+                "device",
+                "--preallocate-mib",
+                "1",
+            ],
+            &[],
+            &state.path,
+        );
+        assert!(!ok);
+        assert!(stderr.contains("PhysicalDrive0"), "stderr: {stderr}");
+
+        let (ok, _, stderr) = run_frage(
+            &[
+                "format",
+                r"\\.\C:",
+                "--mode",
+                "device",
+                "--preallocate-mib",
+                "1",
+            ],
+            &[],
+            &state.path,
+        );
+        assert!(!ok);
+        assert!(stderr.contains("refusing"), "stderr: {stderr}");
+    }
+    #[cfg(unix)]
+    {
+        let (ok, _, stderr) = run_frage(
+            &[
+                "format",
+                "/dev/null",
+                "--mode",
+                "device",
+                "--preallocate-mib",
+                "1",
+            ],
+            &[],
+            &state.path,
+        );
+        assert!(!ok);
+        assert!(stderr.contains("not a block device"), "stderr: {stderr}");
+    }
+
+    assert!(!container.exists());
+    assert!(!root.path.join("FRAGE").exists());
 }

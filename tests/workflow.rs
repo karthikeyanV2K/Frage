@@ -3847,3 +3847,387 @@ fn raw_image_key_rotation_persists_to_image() {
     let check = check_card(&image, NEW_PASS, &totp_code, now).unwrap();
     assert_eq!(check.generation, 4);
 }
+
+#[test]
+fn block_container_card_full_sync_compact_and_recover() {
+    let dir = TempDir::new("block-card");
+    let pc1 = TempDir::new("block-pc1");
+    let pc2 = TempDir::new("block-pc2");
+    let secret = totp::generate_secret();
+    let container = dir.path.join("card.FRAGE.blk");
+    let capacity_mib = 8u64;
+
+    let store = CardStore::initialize_block(
+        &container,
+        Some(capacity_mib),
+        PASSPHRASE,
+        &secret[..],
+        KdfConfig::for_tests(),
+    )
+    .unwrap();
+    assert!(store.is_block());
+    assert!(!store.is_raw());
+    assert!(!store.is_device());
+    assert_eq!(store.block_container_path(), Some(container.as_path()));
+    let info = store.block_info().unwrap().unwrap();
+    assert_eq!(info.block_size, 4096);
+    assert_eq!(info.capacity_mib, Some(capacity_mib));
+    assert_eq!(info.generation, 1);
+    assert_eq!(
+        fs::metadata(&container).unwrap().len(),
+        capacity_mib * 1024 * 1024
+    );
+    assert!(!dir.path.join("FRAGE").exists());
+    drop(store);
+
+    let now = now_unix();
+    let totp_code = code(&secret);
+    let mut repo1 = clone_repository(&container, &pc1.path, PASSPHRASE, &totp_code, now)
+        .unwrap()
+        .repository;
+    assert_eq!(
+        PathBuf::from(repo1.state.remotes.get("sd").unwrap()),
+        fs::canonicalize(&container).unwrap()
+    );
+
+    let big = large_blob(2, 555, 41);
+    write_bytes(&pc1.path, "big.bin", &big);
+    write(&pc1.path, "notes.txt", "block card\n");
+    repo1
+        .add_paths(&["big.bin".to_string(), "notes.txt".to_string()])
+        .unwrap();
+    repo1.commit("block card initial", "alice").unwrap();
+    let push1 =
+        push_repository(&mut repo1, &container, PASSPHRASE, &totp_code, now_unix()).unwrap();
+    assert_eq!(push1.generation, 2);
+    assert_eq!(push1.chunks_pushed, 3);
+
+    let check = check_card(&container, PASSPHRASE, &totp_code, now_unix()).unwrap();
+    assert_eq!(check.generation, 2);
+    assert_eq!(check.objects_checked, push1.objects_pushed);
+    assert_eq!(check.chunks_checked, 3);
+
+    let mut repo2 = clone_repository(&container, &pc2.path, PASSPHRASE, &totp_code, now_unix())
+        .unwrap()
+        .repository;
+    assert_eq!(read_bytes(&pc2.path, "big.bin"), big);
+    assert_eq!(read(&pc2.path, "notes.txt"), "block card\n");
+
+    write(&pc2.path, "notes.txt", "from pc2\n");
+    repo2.add_paths(&["notes.txt".to_string()]).unwrap();
+    repo2.commit("block pc2 edit", "bob").unwrap();
+    let push2 =
+        push_repository(&mut repo2, &container, PASSPHRASE, &totp_code, now_unix()).unwrap();
+    assert_eq!(push2.generation, 3);
+    assert_eq!(push2.chunks_pushed, 0);
+
+    let pull = pull_repository(&mut repo1, &container, PASSPHRASE, &totp_code, now_unix()).unwrap();
+    assert_eq!(pull.generation, 3);
+    assert_eq!(read(&pc1.path, "notes.txt"), "from pc2\n");
+
+    // Compaction and recovery mutations are persisted back into the
+    // fixed-capacity container without changing its preallocated length.
+    let compact =
+        compact_card_with_options(&container, PASSPHRASE, &totp_code, now_unix(), true).unwrap();
+    assert_eq!(compact.generation, 4);
+    assert_eq!(compact.chunks_kept, 3);
+    let check = check_card(&container, PASSPHRASE, &totp_code, now_unix()).unwrap();
+    assert_eq!(check.generation, 4);
+    assert_eq!(check.chunks_checked, 3);
+    let recovered = recover_card(&container, PASSPHRASE, &totp_code, now_unix()).unwrap();
+    assert_eq!(recovered.generation, 4);
+    let check = check_card(&container, PASSPHRASE, &totp_code, now_unix()).unwrap();
+    assert_eq!(check.generation, 4);
+    assert_eq!(
+        fs::metadata(&container).unwrap().len(),
+        capacity_mib * 1024 * 1024
+    );
+
+    // A separate cloned PC still sees the latest block container state.
+    let pc3 = TempDir::new("block-pc3");
+    clone_repository(&container, &pc3.path, PASSPHRASE, &totp_code, now_unix()).unwrap();
+    assert_eq!(read(&pc3.path, "notes.txt"), "from pc2\n");
+    assert_eq!(read_bytes(&pc3.path, "big.bin"), big);
+}
+
+#[test]
+fn block_container_growing_mode_and_capacity_rejection() {
+    let dir = TempDir::new("block-capacity");
+    let pc = TempDir::new("block-capacity-pc");
+    let secret = totp::generate_secret();
+
+    // Auto-growing container: no fixed capacity, small initial footprint.
+    let growing = dir.path.join("growing.FRAGE.blk");
+    let store = CardStore::initialize_block(
+        &growing,
+        None,
+        PASSPHRASE,
+        &secret[..],
+        KdfConfig::for_tests(),
+    )
+    .unwrap();
+    let info = store.block_info().unwrap().unwrap();
+    assert_eq!(info.capacity_mib, None);
+    assert!(fs::metadata(&growing).unwrap().len() < 1024 * 1024);
+    drop(store);
+
+    // Fixed 1 MiB container rejects data that does not fit, leaving the
+    // previous committed generation valid and cloneable.
+    let bounded = dir.path.join("bounded.FRAGE.blk");
+    let store = CardStore::initialize_block(
+        &bounded,
+        Some(1),
+        PASSPHRASE,
+        &secret[..],
+        KdfConfig::for_tests(),
+    )
+    .unwrap();
+    assert_eq!(store.block_info().unwrap().unwrap().capacity_mib, Some(1));
+    drop(store);
+
+    let now = now_unix();
+    let totp_code = code(&secret);
+    let mut repo = clone_repository(&bounded, &pc.path, PASSPHRASE, &totp_code, now)
+        .unwrap()
+        .repository;
+    let too_big = large_blob(24, 17, 7);
+    assert!(too_big.len() > 1024 * 1024);
+    write_bytes(&pc.path, "too-big.bin", &too_big);
+    repo.add_paths(&["too-big.bin".to_string()]).unwrap();
+    repo.commit("too large", "alice").unwrap();
+    let err = push_repository(&mut repo, &bounded, PASSPHRASE, &totp_code, now_unix()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("capacity"),
+        "unexpected error: {err:#}"
+    );
+
+    // Capacity rejection must not corrupt the existing generation.
+    let check = check_card(&bounded, PASSPHRASE, &totp_code, now_unix()).unwrap();
+    assert_eq!(check.generation, 1);
+    assert_eq!(check.objects_checked, 0);
+    let pc2 = TempDir::new("block-capacity-pc2");
+    clone_repository(&bounded, &pc2.path, PASSPHRASE, &totp_code, now_unix()).unwrap();
+
+    // A failed overwrite of an existing container target leaves it intact.
+    let existing = dir.path.join("existing.FRAGE.blk");
+    fs::write(&existing, b"keep me").unwrap();
+    let err = CardStore::initialize_block(
+        &existing,
+        Some(2),
+        PASSPHRASE,
+        &secret[..],
+        KdfConfig::for_tests(),
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{err:#}").contains("already exists"));
+    assert_eq!(fs::read(&existing).unwrap(), b"keep me");
+    assert!(CardStore::initialize_block(
+        &dir.path,
+        Some(2),
+        PASSPHRASE,
+        &secret[..],
+        KdfConfig::for_tests()
+    )
+    .is_err());
+}
+
+#[test]
+fn block_container_key_rotation_and_envelope_updates() {
+    let dir = TempDir::new("rotate-block");
+    let pc1 = TempDir::new("rotate-block-pc1");
+    let pc2 = TempDir::new("rotate-block-pc2");
+    let secret = totp::generate_secret();
+    let now = now_unix();
+    let totp_code = totp::code_at(&secret[..], now).unwrap();
+    let container = dir.path.join("card.FRAGE.blk");
+    let capacity_mib = 8u64;
+
+    let store = CardStore::initialize_block(
+        &container,
+        Some(capacity_mib),
+        PASSPHRASE,
+        &secret[..],
+        KdfConfig::for_tests(),
+    )
+    .unwrap();
+    drop(store);
+    let mut repo1 = clone_repository(&container, &pc1.path, PASSPHRASE, &totp_code, now)
+        .unwrap()
+        .repository;
+    let big = large_blob(2, 222, 33);
+    write_bytes(&pc1.path, "big.bin", &big);
+    write(&pc1.path, "notes.txt", "block before rotate\n");
+    repo1
+        .add_paths(&["big.bin".to_string(), "notes.txt".to_string()])
+        .unwrap();
+    repo1.commit("before rotate", "alice").unwrap();
+    let push1 = push_repository(&mut repo1, &container, PASSPHRASE, &totp_code, now).unwrap();
+    assert_eq!(push1.chunks_pushed, 3);
+    let old_container_bytes = fs::read(&container).unwrap();
+    let old_view = CardRemote::open(&container, PASSPHRASE, &totp_code, now).unwrap();
+    let old_dek = *old_view.data_key;
+    drop(old_view);
+
+    // Failed rotation leaves the container byte-for-byte untouched.
+    assert!(rotate_card_key(
+        &container,
+        "wrong passphrase",
+        &totp_code,
+        "new block passphrase 123",
+        now,
+        KdfConfig::for_tests()
+    )
+    .is_err());
+    assert_eq!(fs::read(&container).unwrap(), old_container_bytes);
+
+    const NEW_PASS: &str = "rotated block passphrase 456";
+    let report = rotate_card_key(
+        &container,
+        PASSPHRASE,
+        &totp_code,
+        NEW_PASS,
+        now,
+        KdfConfig::for_tests(),
+    )
+    .unwrap();
+    assert_eq!(report.chunks_reencrypted, 3);
+    assert_eq!(report.generation, 3);
+    let rotated_container_bytes = fs::read(&container).unwrap();
+    assert_ne!(rotated_container_bytes, old_container_bytes);
+    assert_eq!(
+        fs::metadata(&container).unwrap().len(),
+        capacity_mib * 1024 * 1024
+    );
+
+    assert!(CardRemote::open(&container, PASSPHRASE, &totp_code, now).is_err());
+    let view = CardRemote::open(&container, NEW_PASS, &totp_code, now).unwrap();
+    assert_ne!(*view.data_key, old_dek);
+    assert_eq!(view.metadata.manifests.len(), 1);
+    drop(view);
+    let check = check_card(&container, NEW_PASS, &totp_code, now).unwrap();
+    assert_eq!(check.generation, 3);
+    assert_eq!(check.chunks_checked, 3);
+
+    // Fresh clone works; old clone still unlocks locally and pushes with new passphrase.
+    let repo2 = clone_repository(&container, &pc2.path, NEW_PASS, &totp_code, now)
+        .unwrap()
+        .repository;
+    assert_eq!(read(&pc2.path, "notes.txt"), "block before rotate\n");
+    assert_eq!(read_bytes(&pc2.path, "big.bin"), big);
+    let main_before = repo1.head_commit().unwrap();
+    assert_eq!(repo2.state.branches.get("main"), Some(&main_before));
+    let mut repo1 = Repository::open(&pc1.path, PASSPHRASE, &totp_code, now).unwrap();
+    write(&pc1.path, "after.txt", "after block rotation\n");
+    repo1.add_paths(&["after.txt".to_string()]).unwrap();
+    repo1.commit("after block rotation", "alice").unwrap();
+    let push2 = push_repository(&mut repo1, &container, NEW_PASS, &totp_code, now).unwrap();
+    assert_eq!(push2.generation, 4);
+    let check = check_card(&container, NEW_PASS, &totp_code, now).unwrap();
+    assert_eq!(check.generation, 4);
+
+    // Envelope-only updates (passphrase change + recovery codes) persist into
+    // the block container and survive reopening.
+    let mut store = CardStore::open(&container).unwrap();
+    const CHANGED_PASS: &str = "block changed passphrase 789";
+    store
+        .change_passphrase(
+            NEW_PASS,
+            &totp_code,
+            CHANGED_PASS,
+            now,
+            KdfConfig::for_tests(),
+        )
+        .unwrap();
+    let codes = store
+        .generate_recovery_codes(CHANGED_PASS, &totp_code, 2, now, KdfConfig::for_tests)
+        .unwrap();
+    assert_eq!(codes.len(), 2);
+    drop(store);
+    assert!(CardRemote::open(&container, NEW_PASS, &totp_code, now).is_err());
+    check_card(&container, CHANGED_PASS, &totp_code, now).unwrap();
+    let reopened = CardStore::open(&container).unwrap();
+    let unlocked = reopened.unlock_with_recovery_code(&codes[0], now).unwrap();
+    assert_eq!(unlocked.superblock.generation, 4);
+}
+
+#[test]
+fn device_mode_refuses_unsafe_targets_before_confirmation() {
+    let dir = TempDir::new("device-guard");
+    let secret = totp::generate_secret();
+    let plain = dir.path.join("card.FRAGE.blk");
+    fs::write(&plain, b"plain file").unwrap();
+
+    // Plain files and directories are never valid physical-device targets,
+    // regardless of the supplied confirmation token.
+    for target in [plain.as_path(), dir.path.as_path()] {
+        let err = CardStore::initialize_device(
+            target,
+            1,
+            false,
+            PASSPHRASE,
+            &secret[..],
+            KdfConfig::for_tests(),
+            |_| Ok("FRAGE-DEVICE unused".to_string()),
+        )
+        .err()
+        .unwrap();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("refusing"),
+            "unexpected device refusal: {message}"
+        );
+    }
+    assert_eq!(fs::read(&plain).unwrap(), b"plain file");
+
+    // Zero capacity is rejected explicitly.
+    let err = frage::device::authorize_new_container(&plain, 0, Some("unused"), false).unwrap_err();
+    assert!(format!("{err:#}").contains("non-zero"));
+    // Device authorization requires an exact token and refuses non-devices.
+    assert!(frage::device::authorize_device(&plain, Some("unused")).is_err());
+
+    #[cfg(windows)]
+    {
+        // The OS/boot disk and volume paths are refused before any probing or
+        // confirmation prompt.
+        let err = CardStore::initialize_device(
+            Path::new(r"\\.\PhysicalDrive0"),
+            1,
+            false,
+            PASSPHRASE,
+            &secret[..],
+            KdfConfig::for_tests(),
+            |_| Ok("FRAGE-DEVICE unused".to_string()),
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains("PhysicalDrive0"));
+        let err = CardStore::initialize_device(
+            Path::new(r"\\.\C:"),
+            1,
+            false,
+            PASSPHRASE,
+            &secret[..],
+            KdfConfig::for_tests(),
+            |_| Ok("FRAGE-DEVICE unused".to_string()),
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains("refusing"));
+    }
+    #[cfg(unix)]
+    {
+        let err = CardStore::initialize_device(
+            Path::new("/dev/null"),
+            1,
+            false,
+            PASSPHRASE,
+            &secret[..],
+            KdfConfig::for_tests(),
+            |_| Ok("FRAGE-DEVICE unused".to_string()),
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{err:#}").contains("not a block device"));
+    }
+}

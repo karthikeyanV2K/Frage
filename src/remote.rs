@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::block::BlockContainer;
 use crate::crypto::{open_bytes, seal_bytes, subkey, Sealed, KEY_LEN};
 use crate::envelope::{KeyEnvelope, KEY_FILE_A, KEY_FILE_B};
 use crate::raw::RawImage;
@@ -337,6 +338,9 @@ pub struct CardRemote {
     /// When this card is a raw image, keeps the extracted working tree alive
     /// and exports committed mutations back to the image.
     raw: Option<Arc<RawImage>>,
+    /// When this card is backed by a seekable fixed-block container, persists
+    /// committed mutations into the container journaled generations.
+    block: Option<Arc<BlockContainer>>,
 }
 
 impl CardRemote {
@@ -349,6 +353,7 @@ impl CardRemote {
     ) -> Result<Self> {
         let store = CardStore::open(card_path)?;
         let raw = store.raw.clone();
+        let block = store.block.clone();
         let unlocked = store.unlock(passphrase, totp_code, unix_seconds)?;
         let data_key = unlocked.data_key;
         let id_key = store.envelope.object_id_key(&data_key)?;
@@ -396,6 +401,7 @@ impl CardRemote {
             superblock_slot: unlocked.superblock_slot,
             metadata,
             raw,
+            block,
         })
     }
 
@@ -409,9 +415,13 @@ impl CardRemote {
     ) -> Result<Self> {
         let store = CardStore::open(card_path)?;
         let raw = store.raw.clone();
+        let block = store.block.clone();
         let repo_id = store.envelope.repo_id.clone();
         if repo_id != expected_repo_id {
             bail!("card belongs to a different repository");
+        }
+        if let Some(block) = &block {
+            block.unpack_with_key(data_key, &repo_id)?;
         }
         let id_key = store.envelope.object_id_key(data_key)?;
         let (superblock, superblock_slot) =
@@ -459,21 +469,29 @@ impl CardRemote {
             superblock_slot,
             metadata,
             raw,
+            block,
         })
     }
 
-    /// Path that identifies this card across commands: the raw image file in
-    /// raw mode, otherwise the repository directory.
+    /// Path that identifies this card across commands: the block container
+    /// file/device in block or device mode, the raw image file in raw mode,
+    /// otherwise the repository directory.
     pub fn card_identity_path(&self) -> &Path {
+        if let Some(block) = &self.block {
+            return block.path();
+        }
         self.raw
             .as_ref()
             .map(|raw| raw.image_path())
             .unwrap_or(&self.repo_dir)
     }
 
-    fn persist_raw(&self) -> Result<()> {
+    fn persist_backing(&self) -> Result<()> {
         if let Some(raw) = &self.raw {
             raw.export()?;
+        }
+        if let Some(block) = &self.block {
+            block.persist(&self.data_key, &self.metadata.repo_id)?;
         }
         Ok(())
     }
@@ -571,7 +589,7 @@ impl CardRemote {
             bail!("superblock verification returned an older generation");
         }
         if persist {
-            self.persist_raw()?;
+            self.persist_backing()?;
         }
         self.superblock = best;
         self.superblock_slot = slot;
@@ -2143,7 +2161,7 @@ pub fn compact_card_with_options(
 
     let (metadata_files_removed, segments_removed, trailing_partials_removed) =
         cleanup_compacted_card(&card.repo_dir, &kept_metadata_generations, &kept_segments)?;
-    card.persist_raw()?;
+    card.persist_backing()?;
 
     Ok(CompactReport {
         generation,
@@ -2214,6 +2232,7 @@ pub fn rotate_card_key(
         .context("card failed strict verification before key rotation")?;
     let mut card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
     let repo_id = card.metadata.repo_id.clone();
+    let old_data_key = card.data_key.clone();
     let device_slots_removed = card.envelope.device_slots.len();
     let recovery_codes_removed = card.envelope.recovery_codes.len();
     let enrollment_grants_removed = card.envelope.enrollment_grants.len();
@@ -2443,7 +2462,11 @@ pub fn rotate_card_key(
             &kept_metadata_generations,
             &summary.created_segments,
         )?;
-    card.persist_raw()?;
+    if let Some(block) = &card.block {
+        block.persist_rotated(&old_data_key, &card.data_key, &repo_id)?;
+    } else {
+        card.persist_backing()?;
+    }
 
     Ok(CardKeyRotationReport {
         repository_id: repo_id,
@@ -2613,6 +2636,9 @@ pub fn recover_card(
     let data_key = store.envelope.unlock(passphrase, totp_code, unix_seconds)?;
     let key = metadata_key(&data_key);
     let repo_id = store.envelope.repo_id.clone();
+    if let Some(block) = &store.block {
+        block.unpack_with_key(&data_key, &repo_id)?;
+    }
     let id_k = store.envelope.object_id_key(&data_key)?;
     let previous_generation = superblock::load_best(&store.repo_dir, &data_key, &repo_id)
         .ok()
@@ -2793,7 +2819,7 @@ pub fn recover_card(
     if best.generation != generation {
         bail!("superblock repair verification failed");
     }
-    store.persist()?;
+    store.persist(&data_key)?;
 
     Ok(RecoverReport {
         generation,
@@ -2808,6 +2834,10 @@ pub fn recover_card(
 /// A helper for callers that want to know which card repo path a remote alias
 /// resolves to. Kept public for the CLI.
 pub fn canonical_card_path(card_path: &Path) -> Result<PathBuf> {
+    if crate::device::is_device_path(card_path) {
+        let info = crate::device::inspect_device(card_path)?;
+        return Ok(info.path);
+    }
     if card_path.is_file() {
         return Ok(fs::canonicalize(card_path).unwrap_or_else(|_| card_path.to_path_buf()));
     }

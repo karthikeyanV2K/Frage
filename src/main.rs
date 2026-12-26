@@ -30,6 +30,10 @@ struct Cli {
     /// Path to the local working repository (defaults to current directory).
     #[arg(long, global = true)]
     repository: Option<PathBuf>,
+    /// Explicit typed confirmation token for physical device mode (or set
+    /// FRAGE_DEVICE_CONFIRM). Device operations are refused without it.
+    #[arg(long, global = true)]
+    confirm_device: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -41,11 +45,21 @@ enum Command {
     Init {
         path: PathBuf,
     },
-    /// Initialize an encrypted card repository at <path>/FRAGE.
+    /// Initialize an encrypted card repository in file, raw-image, seekable
+    /// block-container or explicit physical-device mode.
     Format {
         path: PathBuf,
+        /// Storage mode: file | raw | block | device.
         #[arg(long, default_value = "file")]
         mode: String,
+        /// Fixed capacity in MiB for `--mode block` (sparse/preallocated) or
+        /// required `--mode device`. `--mode block` without it grows on demand.
+        #[arg(long)]
+        preallocate_mib: Option<u64>,
+        /// Explicitly allow claiming a non-blank physical device in device mode
+        /// (existing data on the device will be overwritten).
+        #[arg(long)]
+        force_claim: bool,
     },
     /// Clone a card repository to a local working directory.
     Clone {
@@ -352,6 +366,7 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    frage::device::set_process_confirmation(cli.confirm_device.as_deref());
     let repository = cli.repository.clone();
     match cli.command {
         Command::Version => {
@@ -359,7 +374,12 @@ fn run() -> Result<()> {
             Ok(())
         }
         Command::Init { path } => cmd_init(path),
-        Command::Format { path, mode } => cmd_format(path, &mode),
+        Command::Format {
+            path,
+            mode,
+            preallocate_mib,
+            force_claim,
+        } => cmd_format(path, &mode, preallocate_mib, force_claim),
         Command::Clone {
             card,
             destination,
@@ -655,45 +675,171 @@ fn cmd_init(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_format(path: PathBuf, mode: &str) -> Result<()> {
-    if mode != "file" && mode != "raw" {
-        bail!("unsupported storage mode '{mode}' (expected 'file' or 'raw')");
+fn confirm_device_token(info: &frage::device::DeviceInfo) -> Result<String> {
+    let expected = info.confirmation_token();
+    if let Some(provided) = frage::device::provided_confirmation() {
+        return Ok(provided);
     }
+    println!();
+    println!("Type this exact confirmation token to authorize the physical device:");
+    println!("  {expected}");
+    print!("Confirmation token: ");
+    std::io::Write::flush(&mut std::io::stdout()).context("flushing device prompt")?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading device confirmation token")?;
+    let token = line.trim().to_string();
+    if token != expected {
+        bail!("device confirmation token did not match; refusing to touch the device");
+    }
+    Ok(token)
+}
+
+fn cmd_format(
+    path: PathBuf,
+    mode: &str,
+    preallocate_mib: Option<u64>,
+    force_claim: bool,
+) -> Result<()> {
+    if !matches!(mode, "file" | "raw" | "block" | "device") {
+        bail!("unsupported storage mode '{mode}' (expected 'file', 'raw', 'block' or 'device')");
+    }
+    if preallocate_mib.is_some() && mode != "block" && mode != "device" {
+        bail!("--preallocate-mib is only valid with --mode block or --mode device");
+    }
+    if force_claim && mode != "device" {
+        bail!("--force-claim is only valid with --mode device");
+    }
+    if mode == "device" && preallocate_mib.is_none() {
+        bail!("--mode device requires an explicit non-zero --preallocate-mib capacity");
+    }
+
+    let device_info = if mode == "device" {
+        Some(frage::device::inspect_device(&path)?)
+    } else {
+        None
+    };
+    if let Some(info) = &device_info {
+        println!();
+        println!("Physical device selected for Frage container initialization");
+        println!("  Device: {}", info.path.display());
+        println!(
+            "  Size:   {} bytes ({} MiB)",
+            info.size_bytes,
+            info.size_mib()
+        );
+        println!("  Model:  {}", info.model);
+        println!("  Serial: {}", info.serial);
+        if let Some(mib) = preallocate_mib {
+            let requested = mib
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| anyhow!("device container capacity is too large"))?;
+            if requested > info.size_bytes {
+                bail!(
+                    "requested container capacity {mib} MiB exceeds probed device size {} MiB",
+                    info.size_mib()
+                );
+            }
+        }
+    }
+    let device_token = match &device_info {
+        Some(info) => Some(confirm_device_token(info)?),
+        None => None,
+    };
+
     let passphrase = read_new_passphrase()?;
     let secret = totp::generate_secret();
     println!();
     println!("Frage first-time TOTP enrollment");
-    if mode == "file" {
-        let repo_dir = if path.file_name().and_then(|name| name.to_str()) == Some(REPO_DIR_NAME) {
-            path.clone()
-        } else {
-            path.join(REPO_DIR_NAME)
-        };
-        println!("Repository directory: {}", repo_dir.display());
-    } else {
-        println!("Raw image file: {}", path.display());
+    match mode {
+        "file" => {
+            let repo_dir = if path.file_name().and_then(|name| name.to_str()) == Some(REPO_DIR_NAME)
+            {
+                path.clone()
+            } else {
+                path.join(REPO_DIR_NAME)
+            };
+            println!("Repository directory: {}", repo_dir.display());
+        }
+        "raw" => println!("Raw image file: {}", path.display()),
+        "block" => {
+            println!("Block container file: {}", path.display());
+            match preallocate_mib {
+                Some(mib) => println!("Container capacity:   {mib} MiB (preallocated)"),
+                None => println!("Container capacity:   grows on demand"),
+            }
+        }
+        "device" => {
+            let info = device_info
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing physical device inspection result"))?;
+            println!("Block container on device: {}", info.path.display());
+            println!(
+                "Container capacity: {} MiB (existing device data will be overwritten)",
+                preallocate_mib.unwrap_or_default()
+            );
+        }
+        _ => unreachable!(),
     }
     print_totp_enrollment(&secret[..])?;
     let code = confirm_totp(
         &secret[..],
         "Enter the current 6-digit TOTP code to confirm enrollment: ",
     )?;
-    let store = if mode == "file" {
-        CardStore::initialize(&path, &passphrase, &secret[..], KdfConfig::generate())?
-    } else {
-        CardStore::initialize_raw(&path, &passphrase, &secret[..], KdfConfig::generate())?
+    let store = match mode {
+        "file" => CardStore::initialize(&path, &passphrase, &secret[..], KdfConfig::generate())?,
+        "raw" => CardStore::initialize_raw(&path, &passphrase, &secret[..], KdfConfig::generate())?,
+        "block" => CardStore::initialize_block(
+            &path,
+            preallocate_mib,
+            &passphrase,
+            &secret[..],
+            KdfConfig::generate(),
+        )?,
+        "device" => {
+            let capacity_mib =
+                preallocate_mib.ok_or_else(|| anyhow!("device mode requires --preallocate-mib"))?;
+            let token = device_token.unwrap_or_default();
+            CardStore::initialize_device(
+                &path,
+                capacity_mib,
+                force_claim,
+                &passphrase,
+                &secret[..],
+                KdfConfig::generate(),
+                |_| Ok(token.clone()),
+            )?
+        }
+        _ => unreachable!(),
     };
     let unlocked = store.unlock(&passphrase, &code, now_unix())?;
     println!("Initialized Frage card repository.");
     println!("  Repository ID: {}", store.envelope.repo_id);
-    if let Some(image) = store.raw_image_path() {
+    if let Some(info) = store.block_info() {
+        let info = info?;
+        println!("  Container:     {}", info.path.display());
+        if info.is_device {
+            println!("  Storage mode:  device block container");
+        } else if info.capacity_mib.is_some() {
+            println!("  Storage mode:  block container (preallocated)");
+        } else {
+            println!("  Storage mode:  block container (auto-growing)");
+        }
+        if let Some(capacity) = info.capacity_mib {
+            println!("  Capacity:      {capacity} MiB");
+        }
+        println!("  Generation:    {}", unlocked.superblock.generation);
+        println!("  Container gen: {}", info.generation);
+    } else if let Some(image) = store.raw_image_path() {
         println!("  Image file:    {}", image.display());
         println!("  Storage mode:  raw image");
+        println!("  Generation:    {}", unlocked.superblock.generation);
     } else {
         println!("  Directory:     {}", store.repo_dir.display());
         println!("  Storage mode:  file");
+        println!("  Generation:    {}", unlocked.superblock.generation);
     }
-    println!("  Generation:    {}", unlocked.superblock.generation);
     println!();
     println!(
         "Next: `frage clone {} <local-directory>` to create the PC working clone.",

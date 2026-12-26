@@ -9,8 +9,11 @@
 //! Repository objects, MVCC metadata logs, segments and sync are built on top
 //! of these primitives in later milestones.
 
+pub mod block;
 pub mod crypto;
+pub mod device;
 pub mod envelope;
+pub mod lock;
 pub mod pull_request;
 pub mod raw;
 pub mod remote;
