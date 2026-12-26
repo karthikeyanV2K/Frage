@@ -120,3 +120,4 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Full data-key rotation / re-encryption of existing card and local data
 - [x] Content chunk deduplication (64 KiB fixed chunks, manifests, chunk-aware sync/check/recover/compaction)
 - [x] Interactive merge/rebase conflict resolution (`--continue`/`--abort`, markers, persisted pending state)
+- [x] Future completion/hardening roadmap documented in [ROADMAP.md](ROADMAP.md): gap register with priorities and acceptance criteria, custom seekable container v2 / safe physical device mode design options, interactive Git-like `frage shell` terminal REPL plan, fuzzing/independent audit prep, locking/journaling, web hardening, migration tooling and CI/SBOM plan

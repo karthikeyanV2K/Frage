@@ -1,0 +1,272 @@
+# Frage Future Completion, Fixes and Hardening Roadmap
+
+Status: planning document for work after v0.1 (`acc7994`). This captures every known gap/limitation from `SECURITY.md`, `README.md`, `CHECKLIST.md`, plus additional engineering gaps identified while reviewing the codebase. It is a plan, not a claim that these features exist yet.
+
+Nothing in this document overrides the current v0.1 status: 69 tests passing, non-independent self-audit only, file/raw-image modes implemented, physical raw block-device I/O not implemented.
+
+---
+
+## 1. Scope and guiding rules
+
+1. Keep full-word naming: `frage`, `.frage`, `FRAGE/`, `FRAGE1`/future format tags, `*.FRAGE`, full command names.
+2. Keep the card passive: no working tree, daemon, sessions or plaintext secrets on the card.
+3. Local sessions stay local per PC; never write session tokens to card or repository.
+4. Never silently risk destructive writes to a physical device, mounted filesystem or operating-system disk.
+5. Every new storage mode must use staged writes, read-back verification and deterministic rollback/recovery.
+6. Do not claim "secure", "audited" or "production-ready" without independent evidence.
+7. Every completed roadmap item updates `README.md`, `CHECKLIST.md`, `SECURITY.md` and tests in the same commit.
+
+---
+
+## 2. Gap register
+
+Priority scale: **P0** = must fix before calling hardened; **P1** = high value / high risk reduction; **P2** = important feature/ergonomics; **P3** = optional/future.
+
+### 2.1 Security, cryptography and audit
+
+| ID | Gap | Risk | Fix plan | Acceptance criteria | Priority |
+|---|---|---|---|---|---|
+| SEC-01 | No independent security audit | Unknown design/implementation flaws | Prepare audit package (threat model, format spec, code map, test evidence, fuzz corpus); commission external review; track findings to closure | Independent report completed; all critical/high findings fixed and retested | P0 |
+| SEC-02 | No fuzzing / property testing on parsers | Malformed input crash/DoS or parser confusion | Add `cargo-fuzz`/property tests for raw container, envelope JSON, superblocks, metadata, segments, object headers, tree/commit parsing, path normalization, CLI/HTTP parsers; seed corpus from tests; CI/local fuzz job | Fuzz targets run clean for defined time/corpus; regressions converted to tests | P0 |
+| SEC-03 | No formal verification/side-channel review | Confidence gap in crypto/state machine | Document invariant list; consider symbolic/model checking for envelope generation and rotation state machine; external crypto review of KDF/AEAD/key hierarchy/AAD labels | Invariants documented and independently reviewed | P2 |
+| SEC-04 | TOTP is not an offline encryption factor | Offline passphrase guessing bypasses second-factor check | Keep TOTP as online unlock check; optionally add a separate TOTP-derived wrapping factor (second wrapped DEK envelope) only with clear backup/recovery path; document threat model precisely | Decide design; if added, envelope versioned with tests; old envelopes still load; recovery flow defined | P2 |
+| SEC-05 | No rate limiting or lockout for passphrase attempts | Repeated local unlock/CLI/Web attempts unthrottled | Add backoff after failed unlock attempts per repo/card state dir (local only); in-memory/Web login rate limit; never lock out recovery code paths permanently; keep no secrets on card | Backoff tested; no persistent card DoS; user can recover with recovery code | P1 |
+| SEC-06 | Rotation clears device/recovery/enrollment slots | User loses enrolled devices/recovery codes after rotation | Provide guided post-rotation workflow: optional `frage rotate-key --keep-recovery-codes` if implementable by re-wrapping slots under new key during rotation; otherwise explicit warning + `recovery generate`/`device invite` reminder; document migration command | Design for re-wrapping slots (or explicit documented behavior); tests ensure old credentials fail unless explicitly preserved/re-issued | P1 |
+| SEC-07 | Revocation cannot erase already-cloned/decrypted data | Compromised device keeps prior data | Document limitation; add `rotate-key` guidance for post-compromise remediation; optionally add repository ID rotation (new repo ID/clone required) | Documented remediation runbook; tests for rotation behavior | P2 |
+| SEC-08 | No dependency audit / SBOM / reproducible builds / signing | Supply-chain risk | Add `cargo audit`, `cargo deny`, SBOM generation (`cargo cyclonedx`), lockfile policy, reproducible build instructions, optional signed release checksums | Local script runs audit/deny/SBOM; document output; optional release signing | P2 |
+| SEC-09 | Secret handling in env vars/process args | Other local processes can read environment; shell history could leak | Add `--passphrase-file`/stdin mode, avoid passing secrets as CLI args, `zeroize` verified, shell never echoes secrets, keep env support for automation with warning | Secret scan tests; no secrets in history files; docs updated | P1 |
+
+### 2.2 Reliability, crash safety and concurrency
+
+| ID | Gap | Risk | Fix plan | Acceptance criteria | Priority |
+|---|---|---|---|---|---|
+| REL-01 | No cross-process lock | Concurrent CLI/web/processes race local repo/card/image writes | Add OS advisory lock files (`.frage/LOCK`, card `FRAGE/LOCK`, raw sidecar lock) with timeout, stale-lock diagnostics and read-only shared mode where safe; define lock ordering | Concurrency tests: second writer fails cleanly or waits; no partial writes; stale lock recovery | P0 |
+| REL-02 | No crash journal / write-ahead log | Crash during rotation/publication/compaction can leave orphans or require manual repair | Add staged journal records for local swap, card metadata publication and raw export; fsync/rename ordering; startup detection + `frage recover`/`frage repair` cleanup; fault-injection tests for kill at each step | Kill-point tests for every publication step pass; recovery converges to old or new complete generation | P0 |
+| REL-03 | In-process rollback only for rotation | Interrupted rotation can strand backup/staging siblings | Persist rotation intent/phase in journal; detect and resume/rollback on next open; explicit `--resume`/`--abort` guidance | Tests simulate crash between every rotation phase | P1 |
+| REL-04 | No session/web state OS permission hardening | Local session JSON readable by other same-account processes; session lifecycle simple | Use OS user-only file permissions; optional OS keyring/DPAPI for session token store; review session rotation/expiry/logout-all | Tests verify restricted permissions where supported; logout/expiry/revocation coverage | P1 |
+| REL-05 | Web in-memory repo state can diverge from CLI/running server | Stale UI/write conflicts | Detect repo/card generation change before writes; reload or return 409; optional file watcher | Browser write after external CLI change is refused with clear message or cleanly reloaded | P2 |
+| REL-06 | No multi-user/concurrent writer coordination | Lost updates if two PCs push from stale clones | Keep single-writer model; improve conflict guidance, allow pull/rebase UI assist; document explicitly | Docs and error messages clear; tests cover concurrent push rejection | P3 |
+
+### 2.3 Web hardening
+
+| ID | Gap | Risk | Fix plan | Acceptance criteria | Priority |
+|---|---|---|---|---|---|
+| WEB-01 | Loopback plain HTTP, no TLS | Local network/browser/extension risk; cookie not Secure | Keep loopback-only by default; document threat model; optional TLS with local certificate if needed; never expose `0.0.0.0` unless explicit hardened mode | Host binding tests; docs; optional TLS design | P2 |
+| WEB-02 | No Host-header allowlist / DNS-rebinding defense | Malicious site may reach loopback server via DNS rebinding | Require `Host` header in `127.0.0.1:<port>` / `localhost:<port>` allowlist; reject missing/other hosts; validate `Origin`/`Referer` on write requests | Request tests for allowed/blocked Host/Origin | P0 |
+| WEB-03 | No login rate limiting/brute-force protection | One-time token endpoint can be hammered | Rate limit login attempts per socket/process, constant-time token comparison, shorter bootstrap window, explicit regenerate | Tests for throttling and token invalidation | P1 |
+| WEB-04 | Session lifecycle basic | No session rotation/privilege separation/CSRF rotation | Regenerate session token on login; rotate CSRF token with session; add idle/absolute expiry config; `frage session list/revoke` docs; secure cookie flags in HTTPS mode | Tests for rotation/expiry/revocation | P1 |
+| WEB-05 | Browser write feature gaps | Binary/large files, force sync, rollback options not available | Keep safe defaults; add explicit opt-in advanced actions with confirmation; chunked upload if justified | Documented and tested or intentionally kept CLI-only | P3 |
+| WEB-06 | Web push uses local data key; fails after card key rotation | User confusion/error after rotating card from another PC | Detect card envelope/key mismatch, show clear "re-clone required" action/error; add helper `frage sync-card-credentials` or re-clone guidance; do not silently use stale key | Existing clone gets actionable error; docs updated; tests for mismatch | P1 |
+
+### 2.4 Storage, card modes and physical limitations
+
+| ID | Gap | Risk | Fix plan | Acceptance criteria | Priority |
+|---|---|---|---|---|---|
+| STO-01 | Raw mode is whole-image temp extraction + rewrite | Needs ~2x free space, slow on large cards, no in-place updates | Add custom **seekable container/block-image v2** mode (see section 3): fixed header/superblocks + encrypted fixed-size blocks/segments with in-place append/patch + journal; no full image rewrite | Random-access read/write tests; crash tests; free-space requirement O(changed blocks), not full tree | P1 |
+| STO-02 | No physical raw block-device I/O | Cannot target unformatted/raw SD sectors directly | Add explicit `BlockDevice` backend behind strict safety layer (section 3); keep file mode default; refuse mounted/OS/unknown devices; require deliberate flags + typed confirmation + device fingerprint | Image-backed simulation tests only in normal test suite; manual device test plan; no unsafe default | P2 |
+| STO-03 | No secure erase / flash remanence handling | Deleted/rotated data may remain in flash/backups | Document clearly; add `frage sanitize` best-effort overwrite path for file/container images only; never claim physical flash erase; recommend full-card overwrite/encryption key rotation | Docs and honest warnings; tests on regular image files only | P2 |
+| STO-04 | No raw-mode recovery from damaged container framing | One corrupted header/path can block all extraction | Add container v2 mirror/checksummed index blocks, dual superblocks, salvage mode scanning for valid segment frames, integrity metadata | Corrupt header/index tests recover or salvage independently; documented limits | P1 |
+| STO-05 | Container framing/path metadata not authenticated internally | Leakage/tamper of path/size framing | In container v2 encrypt/authenticate all directory/index metadata; keep only minimal magic/version/block geometry plaintext | Tamper tests reject; metadata leakage reviewed | P1 |
+| STO-06 | No migration / format versioning tool | Existing cards cannot adopt chunking/v2 easily | Add explicit format/version field, `frage migrate` preflight, staged rewrite with old-generation retention and rollback; support `--check-only`, `--keep-backup`, `--to <mode/version>` | Migration tests for file and raw-image cards; interrupted migration recovers; old cards still readable or clear upgrade error | P1 |
+| STO-07 | Fixed-size chunking only | Edits shift boundaries and reduce dedup | Add content-defined chunking (e.g., Buzhash/Rabin/GEAR) behind versioned chunking format; keep manifest compatibility/versioning | Re-chunk tests show reuse after insert/delete; migration path via STO-06 | P2 |
+| STO-08 | Raw mode no inter-process lock | Concurrent raw image mutations race | Included in REL-01 via sidecar lock and container v2 lock record | Concurrency tests | P1 |
+| STO-09 | Physical SD/USB performance/long-run behavior unknown | Wear, fsync semantics, removals | Add soak/fault-injection suite with removable media; measure fsync/rename behavior; document card quality requirements | Soak test report; no data loss in simulated power-loss tests | P2 |
+
+### 2.5 Repository/workflow fixes
+
+| ID | Gap | Risk | Fix plan | Acceptance criteria | Priority |
+|---|---|---|---|---|---|
+| REPO-01 | Deletion conflict detection only compares deleted commit | Stale deletion can remove a ref recreated at same commit | Add tombstone generation/revision counter or deletion timestamp/sequence in card metadata; conflict if any recreation happened after tombstone | Tests recreate same commit after delete and ensure stale tombstone does not remove it | P1 |
+| REPO-02 | Tags immutable; `--force` replaces branch tip | Force sync discards unshared history | Keep safe default; add `--backup-ref` or reflog/list of overwritten tips; improve warnings/confirmation | Overwritten tip stored in encrypted local ref log or backup branch | P2 |
+| REPO-03 | Rebase linear-only and rewrites IDs | Merge commits rejected; pushes after rebase need force | Documented; optionally support `--rebase-merges` later; add `--force-with-lease`-style check using expected card generation/tip | Expected-tip guard tested; optional merge-preserving rebase design | P2 |
+| REPO-04 | Whole-file conflict markers, binary ours fallback | Harder resolution for large files/binary | Add hunk-level diff3-style conflict markers for text; binary conflict stores base/ours/theirs blobs accessible via `frage show`/checkout commands | Tests for multi-hunk conflicts; binary conflict can materialize both sides | P1 |
+| REPO-05 | Pending merge/rebase state local-only | Another PC cannot resume pending operation | Document local-only; add `frage status` clear summary and `--abort` recovery docs; optionally allow export/import of pending patch | Docs/status output; no surprise sync; optional export | P2 |
+| REPO-06 | Compaction drops recovery history except one previous generation | `recover` cannot roll back far | Add `--keep N` generations or `--keep-all` config, with disk usage warning; default remains safe | Tests for N retained generations and recover selection | P2 |
+| REPO-07 | PR revision conflicts rejected without merge tooling | Concurrent PR edits require manual resolution | Add `frage pull-request show --conflicts`/field-level merge or explicit accept-theirs/theirs choice with audit record | Tests for conflict resolution commands; revisions sane | P2 |
+| REPO-08 | Chunking needs re-upload | Existing cards miss dedup | Covered by STO-06 migration and normal push upgrade docs | Migration test | P2 |
+
+### 2.6 CLI, documentation and quality-of-life
+
+| ID | Gap | Risk | Fix plan | Acceptance criteria | Priority |
+|---|---|---|---|---|---|
+| CLI-01 | **No Git-like interactive Frage shell** | Users must retype `frage` per command; branch/check workflows less fluid | Implement `frage shell` REPL (section 4) wrapping all existing commands with context prompt/history/help/completion and safe credential handling | Interactive and piped E2E tests; all subcommands reachable; no secrets in history/log; `--help` docs | P0 |
+| CLI-02 | Monolithic `src/main.rs` owns CLI parsing/dispatch | Harder to test/refactor for shell/library | Split CLI parser/dispatch into `src/cli.rs` (or module tree) with testable `execute(args, context)`; keep binary thin | No behavior regression; unit tests call parser/dispatch; existing CLI tests pass | P0 |
+| CLI-03 | Non-interactive `format`/`init` awkward because TOTP secret is generated then confirmed via console | Automation needs helper/pty | Add documented non-interactive enrollment: `FRAGE_TOTP_SECRET`/secret file or `--print-enrollment-secret` paired with confirmation flag, with clear security warning; shell flow still prompts securely | CLI test formats card non-interactively without helper binary | P1 |
+| CLI-04 | Output not machine-readable | Scripting hard | Add `--json` for `status`, `check`, `log`, `branch`, `pull-request`, sync/rotate reports; stable schemas | JSON schema tests; human output unchanged | P1 |
+| CLI-05 | No `doctor`/self-test/diagnostics command | Troubleshooting difficult | Add `frage doctor [path]` checking permissions, locks, temp space, card filesystem, format version, orphan files, session store, without exposing secrets | Tests for healthy and damaged fixtures | P2 |
+| CLI-06 | Help/error messages could better explain remediation | Users hit errors like web re-clone caveat | Add structured errors with suggested next command; docs cross-links | Error-message review/tests | P2 |
+| CLI-07 | No shell completions/man pages | Discoverability | Generate shell completions and docs via clap; add to release artifacts | Generated files tested | P3 |
+
+---
+
+## 3. Physical raw limitation and custom storage modes
+
+The current raw mode deliberately refuses physical devices and mounted directories. It stores the normal card tree inside a framed regular image file, extracting/rewriting the entire image per mutation. This is safe but not a physical block-device driver.
+
+The user understands physical device limitations; the following options are ordered from safest to most invasive. They can share the same encrypted repository format above a backend trait.
+
+### Option A — **File mode on mounted SD/USB (recommended today)**
+- Use `frage format F:\ --mode file` or a dedicated folder on the mounted card.
+- Advantages: already implemented, tested on real FAT32 `F:`, no device-risk code, OS handles wear/fs locking.
+- Limitations: filesystem exposure of file names/metadata sizes, FAT32 reliability, no raw-sector control.
+- Work needed: improve guidance/doctor checks, FAT32 fsync guidance, optional file-mode journal/lock.
+
+### Option B — **Single container image on mounted card (today's raw mode, improved)**
+- One `*.FRAGE.img` file on card; card filesystem sees one file.
+- Immediate improvements possible without physical block access:
+  - Add sidecar lock (REL-01/STO-08).
+  - Add crash journal for export (REL-02).
+  - Add backup/previous image file (`*.FRAGE.img.bak`) until verified promote.
+  - Verify free space before export and report clearly.
+- Limitation remains: whole-image rewrite and temp space O(card size).
+
+### Option C — **Seekable fixed-block container v2 / custom mode (best near-term answer)**
+Goal: overcome the main raw-image limitations without touching physical devices.
+- One container file (e.g., `FRAGE.BLK`) with fixed-size encrypted blocks/sectors and a small dual-superblock header.
+- Store segments/metadata as append-mostly blocks with a block table; update in place by writing new blocks + journal record, then flipping superblock generation.
+- Periodic compaction reclaims dead blocks; free-space bitmap stored redundantly/encrypted.
+- No full extraction/rewrite of the whole image; works on mounted FAT/exFAT/NTFS and can later be mapped to a physical block device.
+- Container structure:
+  - Plaintext header: magic `FRAGEBLK1`, version, block size, UUID, header checksum; dual superblocks A/B (encrypted/authenticated metadata pointer + generation + journal pointer).
+  - Encrypted index/block map under data key with AAD bound to repo ID, generation and block number.
+  - Encrypted data blocks with per-block nonces/AAD binding block ID/generation/kind to prevent cut-and-paste/replay.
+  - Write-ahead journal area with commit record + checksums; replay/rollback on open.
+  - Optional salvage scan for valid superblock/journal copies.
+- Benefits: O(changed data) writes, lower temp space, recoverable header/index corruption via dual copies/journal, same backend contract can later target physical devices.
+- Acceptance: random-access block tests, tamper/replay tests, kill-point crash tests, large-image performance tests, format migration from file/raw via STO-06.
+
+### Option D — **Physical block-device backend (future, explicit/opt-in)**
+- New backend trait abstraction: `trait CardBackend { read_block, write_block, flush, lock, geometry, ... }` with implementations `DirFileBackend`, `ImageFileBackend`, `BlockDeviceBackend`.
+- Target only a container owned by Frage on the device (e.g., beginning/end reserved partition or whole device with FRAGEBLK1 magic), never an OS disk or arbitrary mounted filesystem.
+- Required safety gates:
+  1. Explicit `--mode device --device <id>` and typed confirmation including device model/serial/size/fingerprint.
+  2. Refuse system disk, boot disk, mounted filesystems, write-protected/read-only devices, unknown geometry, and devices already containing other filesystems unless `--force-claim` is passed with clear warning.
+  3. OS-specific enumeration (Windows `\\.\PhysicalDriveN` + volume mapping; Linux `/dev/disk/by-id` + `/proc/mounts`), prefer stable by-id paths.
+  4. Exclusive device lock and dismount/volume lock where possible; flush/fsync semantics validated.
+  5. Dry-run/inspect mode first; image-file test backend in CI; no destructive physical test in automated tests.
+  6. Recovery/factory-reset instructions clearly documented.
+- Physical flash limitations (wear-leveling, remanence, FTL) remain; never claim secure erase.
+
+### Option E — **Preallocated file with sparse/large container**
+- Simpler intermediate: preallocate a fixed container file and use seekable block format from Option C without physical device handling. Useful on exFAT/NTFS cards where OS file locking works.
+- Recommended first implementation of Option C on mounted cards, then reuse for Option D.
+
+---
+
+## 4. Git-like Frage CLI shell (terminal REPL)
+
+Requirement: `frage shell` should feel like a Git-style interactive terminal and expose **all operations** (status, add, commit, branch, switch, merge, rebase, tag, restore, diff, log, show, remote, push, pull, sync, pull-request, check, recover, compact, recovery, passphrase, rotate-key, device, clone, init, format, unlock, serve, help/exit) with branch/repository context in the prompt.
+
+### 4.1 User experience
+- Launch: `frage shell [--repository <path>]` or `frage shell <path>`; if no repo open, prompt shows `frage>` and `open <path>`/`clone`/`init` establish context.
+- Prompt examples:
+  - `frage>` no repo
+  - `frage [my-project] main>` local repo
+  - `frage [sd card] card>` card context for card commands (`check`, `recover`, `compact`, `rotate-key`, device/recovery)
+  - `frage [pending merge] main>` dirty/pending state indicator
+- Commands input like Git:
+  - `status`, `add .`, `commit -m "msg"` (accept both `-m`/`--message` aliases for ergonomics if compatible with clap)
+  - `branch`, `branch create feature`, `switch feature`
+  - `log --all --limit 10`, `diff`, `show HEAD`
+  - `merge feature`, `merge --continue`, `merge --abort`
+  - `rebase main`, `check`, `compact`, `pull-request list`, `push`, `pull`, `sync`
+  - `help`, `help <command>`, `clear`, `pwd`/`context`, `open <path>`, `cd`/`use <repo|card>` optional, `exit`/`quit`/Ctrl+D
+- Context/aliases:
+  - `open <path>` detects local repo (`.frage`) vs card (`FRAGE` or raw image) and sets context; `close` returns to `frage>`.
+  - Optional `branch` in prompt auto-refreshes after switch/commit/merge/rebase/checkout.
+- History/completion:
+  - Line editing/history via `rustyline` (or equivalent) stored in local state dir, permissions user-only, configurable `FRAGE_HISTORY_FILE`/disable flag.
+  - Never write passphrases/TOTP codes/secrets to history (disable echo for secret prompts).
+  - Tab completion for subcommands, local branch/tag names, paths (best-effort).
+- Scripting/non-TTY:
+  - If stdin is not a TTY, read commands line-by-line (no prompt/history); stop on error unless `--continue-on-error`; exit nonzero on failure.
+  - Support `frage shell --command "check" --command "status"` or `-c` for one-shot commands and `--json` where available.
+- `serve` inside shell: warn it runs in foreground/blocking; either refuse with hint to run separate terminal or allow explicit `serve --foreground`. Prefer refuse in interactive shell to keep shell responsive, while still running via normal CLI.
+- Safety:
+  - Destructive commands (`format`, `rotate-key`, `compact`, `recover`, `push --force`, `pull --force`, `device revoke`) show summary/confirmation unless `--yes`/env configured.
+  - Credential acquisition:
+    - Reuse existing env/flag behavior for compatibility.
+    - Interactive shell can securely prompt passphrase/TOTP once per command or hold an unlocked session/key in memory with zeroization and idle timeout (`FRAGE_SHELL_UNLOCK_TTL`, default e.g. 15 min), never persisted, locked after timeout.
+    - Card and local contexts have separate credentials; context switch clears/does not leak cached secrets across repos.
+    - Lock command `lock` clears cached keys.
+  - Errors printed clearly; shell stays alive after recoverable command error, returns failure on scripted exit if any command failed.
+
+### 4.2 Implementation plan
+1. Refactor `src/main.rs` into `src/cli.rs` (clap definitions, parse/dispatch, output helpers) + thin `src/main.rs`; keep `src/lib.rs` library boundaries.
+2. Introduce an execution context struct (`RepoContext`, optional `CardContext`, credential cache with `Zeroizing`, cwd, state dir, output mode).
+3. Add `frage shell` subcommand with clap; implement line reader abstraction (interactive rustyline, non-interactive buffered stdin).
+4. Implement tokenizer compatible with quoted strings and Windows paths; call clap parser with `no_binary_name` (or manual dispatch) so all existing commands work identically.
+5. Add prompt context loader (local repo branch/head/pending; card path/generation if readable) refreshed after commands.
+6. Add history, help/clear/quit/open/context/lock builtins; configurable history path/permissions.
+7. Add tests:
+   - Unit: tokenizer, prompt context, command parsing, history secret exclusion.
+   - CLI E2E: pipe script into `frage shell` (open repo, status, add, commit, branch create/switch, merge/rebase abort, log, check, compact, pull-request, exit) and verify outputs/exit codes; one-shot `-c`.
+   - Manual/Win+Linux interactive smoke check.
+8. Update README quick-start/demo and command reference with shell usage and security notes.
+
+### 4.3 Acceptance criteria
+- `frage shell` executes every existing subcommand except intentionally blocking `serve` (with clear handling).
+- Prompt shows repo path/branch/card context and updates immediately after branch/switch/commit/merge/rebase/check/rotate.
+- Piped non-interactive scripts work and return correct exit status.
+- No secret is echoed, written to history/log files, or left in process args.
+- Existing 69 tests still pass; new shell tests added.
+
+---
+
+## 5. Recommended implementation order (milestones)
+
+### Milestone A — CLI shell and UX foundation
+- CLI-01, CLI-02, CLI-03, CLI-04, CLI-05.
+- Deliver `frage shell`, testable CLI module, `--json`, non-interactive init/format path, `doctor`.
+- Reason: improves usability/testing for everything that follows and directly addresses the user request.
+
+### Milestone B — Reliability and crash safety
+- REL-01, REL-02, REL-03, REL-06, STO-08.
+- File locks, write-ahead journal, crash-point tests, rotation resume/rollback, raw sidecar lock.
+- Reason: storage format changes and migration depend on crash-safe primitives.
+
+### Milestone C — Web hardening
+- WEB-01, WEB-02, WEB-03, WEB-04, WEB-05, WEB-06, REL-04, REL-05.
+- Host/Origin checks, login rate limiting, session rotation, card-rotation mismatch error/guidance.
+
+### Milestone D — Security verification
+- SEC-01, SEC-02, SEC-04, SEC-05, SEC-06, SEC-09, SEC-08.
+- Fuzz/property suite first, then external audit readiness; dependency/SBOM scripts; slot-preserving rotation design if feasible.
+
+### Milestone E — Storage v2 custom mode and migration
+- STO-01, STO-04, STO-05, STO-06, STO-07, STO-03, REPO-06.
+- Block container v2 with journal, dual superblocks, encrypted block map, salvage; migration command; content-defined chunking; compaction retention.
+
+### Milestone F — Optional physical block-device backend
+- STO-02, STO-09, STO-03 device docs.
+- Reuse container v2 with strict safety gates; image-backed simulation tests only; manual hardware test plan; avoid claiming secure erase.
+
+### Milestone G — Repository and workflow polish
+- SEC-07, REPO-01..REPO-08, CLI-06, CLI-07, SEC-03 optional.
+- Tombstone generation fix, reflog/backup refs, better conflicts, PR conflict tools, completions/man pages.
+
+---
+
+## 6. Cross-cutting test and release requirements
+
+Every milestone must ship with:
+- Unit/integration/CLI tests and updated test count in `CHECKLIST.md`/`README.md`.
+- `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, full `cargo test`.
+- `git diff --check`.
+- `SECURITY.md` update if threat model, crypto, storage format, web exposure or trust boundary changes.
+- Backward compatibility decision documented: old card/local formats load or fail with actionable migration guidance.
+- No GitHub Actions assumption: CI item SEC-08 is optional/later; local scripts/tests remain primary unless CI is explicitly approved.
+- No shortcuts that weaken file-mode defaults or physical-device safety.
+
+---
+
+## 7. Definition of done for the overall product hardening
+
+1. Independent audit completed and findings closed or documented with risk acceptance.
+2. Fuzz/property suite running locally with stable corpus/regression tests.
+3. Crash-safe locking/journal implemented and kill-point tested.
+4. Web hardening (Host/Origin, rate limiting, session lifecycle, rotation mismatch guidance) complete.
+5. Custom block/container v2 mode implemented with migration and corruption salvage; works as image file and later as optional safe physical-device backend.
+6. Interactive `frage shell` covers all commands with context, history, help, non-interactive scripting and secret-safe behavior.
+7. SBOM/dependency audit/reproducible-build/signing guidance available locally.
+8. Honest documentation remains: no "secure" or "production ready" claims without evidence.
