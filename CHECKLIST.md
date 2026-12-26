@@ -105,6 +105,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] `cargo test` passes (20 library unit tests + 7 foundation + 33 workflow + 3 web + 6 CLI end-to-end = 69 tests)
 - [x] `cargo clippy --all-targets` clean
 - [x] README updated with working command reference, storage/data model, security notes and limitations
+- [x] Real removable FAT32 `F:` card non-destructive file-mode validation: dedicated test repo formatted/initialized, `check`, two clones, commits/branch/PR/chunked blob, `push`, `pull`, `compact`, `recover`, `rotate-key` with new passphrase, old-passphrase rejection, post-rotation clone/check and cleanup (only pre-existing `System Volume Information` remained on `F:`; no raw writes)
 
 ## 8. Deferred (not in v0.1 checklist)
 
@@ -115,6 +116,7 @@ Status legend: `[x]` done and tested, `[ ]` not done, `[~]` partial / documented
 - [x] Raw-mode storage backend as a single container image file with explicit safety refusals (physical block-device access remains deferred)
 - [x] Device enrollment (per-PC keys approved by existing device + admin TOTP)
 - [x] Recovery codes, passphrase change/reset
+- [x] Non-independent security self-audit documented in [SECURITY.md](SECURITY.md) (scope/threat model, implemented controls, residual risks, test evidence, out-of-scope and production-readiness caveats)
 - [x] Full data-key rotation / re-encryption of existing card and local data
 - [x] Content chunk deduplication (64 KiB fixed chunks, manifests, chunk-aware sync/check/recover/compaction)
 - [x] Interactive merge/rebase conflict resolution (`--continue`/`--abort`, markers, persisted pending state)
