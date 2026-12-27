@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 use crate::block::BlockContainer;
 use crate::crypto::{open_bytes, seal_bytes, subkey, Sealed, KEY_LEN};
 use crate::envelope::{KeyEnvelope, KEY_FILE_A, KEY_FILE_B};
+use crate::lock::LockFile;
 use crate::raw::RawImage;
 use crate::repository::{
     Commit, ObjectKind, PullRequest, RefTombstone, RepoState, Repository, Tree,
@@ -341,9 +342,106 @@ pub struct CardRemote {
     /// When this card is backed by a seekable fixed-block container, persists
     /// committed mutations into the container journaled generations.
     block: Option<Arc<BlockContainer>>,
+    /// File-mode storage lock from the underlying [`CardStore`]. Raw and block
+    /// backends carry their own locks inside those handles.
+    _lock: Option<Arc<LockFile>>,
+}
+
+fn load_metadata_snapshot(
+    repo_dir: &Path,
+    data_key: &[u8; KEY_LEN],
+    repo_id: &str,
+    superblock: &SuperblockPayload,
+) -> Result<CardMetadata> {
+    if superblock.metadata_length == 0 {
+        return Ok(CardMetadata::empty(repo_id, superblock.generation));
+    }
+    let key = metadata_key(data_key);
+    let primary = read_metadata_copy(
+        repo_dir,
+        &superblock.metadata_log,
+        &key,
+        repo_id,
+        superblock.generation,
+    );
+    let mirror = read_metadata_copy(
+        repo_dir,
+        &superblock.metadata_mirror,
+        &key,
+        repo_id,
+        superblock.generation,
+    );
+    match (primary, mirror) {
+        (Ok(a), Ok(b)) => {
+            if a != b {
+                bail!("metadata log and mirror are both valid but differ");
+            }
+            Ok(a)
+        }
+        (Ok(a), Err(_)) => Ok(a),
+        (Err(_), Ok(b)) => Ok(b),
+        (Err(e1), Err(e2)) => Err(anyhow!(
+            "both metadata copies failed verification: log: {e1:#}; mirror: {e2:#}"
+        )),
+    }
 }
 
 impl CardRemote {
+    fn from_parts(
+        store: CardStore,
+        data_key: Zeroizing<[u8; KEY_LEN]>,
+        superblock: SuperblockPayload,
+        superblock_slot: Slot,
+    ) -> Result<Self> {
+        let repo_id = store.envelope.repo_id.clone();
+        let id_key = store.envelope.object_id_key(&data_key)?;
+        let metadata = load_metadata_snapshot(&store.repo_dir, &data_key, &repo_id, &superblock)?;
+        Ok(Self {
+            repo_dir: store.repo_dir,
+            envelope: store.envelope,
+            data_key,
+            id_key,
+            superblock,
+            superblock_slot,
+            metadata,
+            raw: store.raw,
+            block: store.block,
+            _lock: store.lock,
+        })
+    }
+
+    fn from_unlocked_card(unlocked: crate::store::UnlockedCard) -> Result<Self> {
+        let crate::store::UnlockedCard {
+            store,
+            data_key,
+            superblock,
+            superblock_slot,
+        } = unlocked;
+        Self::from_parts(store, data_key, superblock, superblock_slot)
+    }
+
+    fn from_store_with_data_key(
+        store: CardStore,
+        data_key: &[u8; KEY_LEN],
+        expected_repo_id: &str,
+    ) -> Result<Self> {
+        let repo_id = store.envelope.repo_id.clone();
+        if repo_id != expected_repo_id {
+            bail!("card belongs to a different repository");
+        }
+        if let Some(block) = &store.block {
+            block.unpack_with_key(data_key, &repo_id)?;
+        }
+        let (superblock, superblock_slot) =
+            superblock::load_best(&store.repo_dir, data_key, &repo_id)?;
+        Self::from_parts(
+            store,
+            Zeroizing::new(*data_key),
+            superblock,
+            superblock_slot,
+        )
+    }
+
     /// Open and unlock a card and load its committed metadata snapshot.
     pub fn open(
         card_path: &Path,
@@ -352,57 +450,8 @@ impl CardRemote {
         unix_seconds: u64,
     ) -> Result<Self> {
         let store = CardStore::open(card_path)?;
-        let raw = store.raw.clone();
-        let block = store.block.clone();
         let unlocked = store.unlock(passphrase, totp_code, unix_seconds)?;
-        let data_key = unlocked.data_key;
-        let id_key = store.envelope.object_id_key(&data_key)?;
-        let repo_id = store.envelope.repo_id.clone();
-        let key = metadata_key(&data_key);
-        let metadata = if unlocked.superblock.metadata_length == 0 {
-            CardMetadata::empty(&repo_id, unlocked.superblock.generation)
-        } else {
-            let primary = read_metadata_copy(
-                &store.repo_dir,
-                &unlocked.superblock.metadata_log,
-                &key,
-                &repo_id,
-                unlocked.superblock.generation,
-            );
-            let mirror = read_metadata_copy(
-                &store.repo_dir,
-                &unlocked.superblock.metadata_mirror,
-                &key,
-                &repo_id,
-                unlocked.superblock.generation,
-            );
-            match (primary, mirror) {
-                (Ok(a), Ok(b)) => {
-                    if a != b {
-                        bail!("metadata log and mirror are both valid but differ");
-                    }
-                    a
-                }
-                (Ok(a), Err(_)) => a,
-                (Err(_), Ok(b)) => b,
-                (Err(e1), Err(e2)) => {
-                    return Err(anyhow!(
-                        "both metadata copies failed verification: log: {e1:#}; mirror: {e2:#}"
-                    ))
-                }
-            }
-        };
-        Ok(Self {
-            repo_dir: store.repo_dir,
-            envelope: store.envelope,
-            data_key,
-            id_key,
-            superblock: unlocked.superblock,
-            superblock_slot: unlocked.superblock_slot,
-            metadata,
-            raw,
-            block,
-        })
+        Self::from_unlocked_card(unlocked)
     }
 
     /// Open a card using an already-unlocked repository data key. This is
@@ -414,63 +463,7 @@ impl CardRemote {
         expected_repo_id: &str,
     ) -> Result<Self> {
         let store = CardStore::open(card_path)?;
-        let raw = store.raw.clone();
-        let block = store.block.clone();
-        let repo_id = store.envelope.repo_id.clone();
-        if repo_id != expected_repo_id {
-            bail!("card belongs to a different repository");
-        }
-        if let Some(block) = &block {
-            block.unpack_with_key(data_key, &repo_id)?;
-        }
-        let id_key = store.envelope.object_id_key(data_key)?;
-        let (superblock, superblock_slot) =
-            superblock::load_best(&store.repo_dir, data_key, &repo_id)?;
-        let key = metadata_key(data_key);
-        let metadata = if superblock.metadata_length == 0 {
-            CardMetadata::empty(&repo_id, superblock.generation)
-        } else {
-            let primary = read_metadata_copy(
-                &store.repo_dir,
-                &superblock.metadata_log,
-                &key,
-                &repo_id,
-                superblock.generation,
-            );
-            let mirror = read_metadata_copy(
-                &store.repo_dir,
-                &superblock.metadata_mirror,
-                &key,
-                &repo_id,
-                superblock.generation,
-            );
-            match (primary, mirror) {
-                (Ok(a), Ok(b)) => {
-                    if a != b {
-                        bail!("metadata log and mirror are both valid but differ");
-                    }
-                    a
-                }
-                (Ok(a), Err(_)) => a,
-                (Err(_), Ok(b)) => b,
-                (Err(e1), Err(e2)) => {
-                    return Err(anyhow!(
-                        "both metadata copies failed verification: log: {e1:#}; mirror: {e2:#}"
-                    ))
-                }
-            }
-        };
-        Ok(Self {
-            repo_dir: store.repo_dir,
-            envelope: store.envelope,
-            data_key: Zeroizing::new(*data_key),
-            id_key,
-            superblock,
-            superblock_slot,
-            metadata,
-            raw,
-            block,
-        })
+        Self::from_store_with_data_key(store, data_key, expected_repo_id)
     }
 
     /// Path that identifies this card across commands: the block container
@@ -1272,8 +1265,7 @@ pub fn clone_repository_with_recovery_code(
     validate_clone_destination(destination)?;
     let store = CardStore::open(card_path)?;
     let unlocked = store.unlock_with_recovery_code(recovery_code, unix_seconds)?;
-    let card =
-        CardRemote::open_with_data_key(card_path, &unlocked.data_key, &store.envelope.repo_id)?;
+    let card = CardRemote::from_unlocked_card(unlocked)?;
     clone_from_card(card, destination)
 }
 
@@ -1292,13 +1284,14 @@ where
 {
     validate_clone_destination(destination)?;
     let mut store = CardStore::open(card_path)?;
+    let repo_id = store.envelope.repo_id.clone();
     let (data_key, totp_secret, slot) = store.claim_enrollment(
         invite_code,
         device_passphrase,
         unix_seconds,
         make_device_kdf(),
     )?;
-    let card = CardRemote::open_with_data_key(card_path, &data_key, &store.envelope.repo_id)?;
+    let card = CardRemote::from_store_with_data_key(store, &data_key, &repo_id)?;
     let clone = clone_from_card(card, destination)?;
     Ok(EnrollmentCloneReport {
         clone,
@@ -2052,9 +2045,11 @@ pub fn compact_card_with_options(
     unix_seconds: u64,
     keep_previous: bool,
 ) -> Result<CompactReport> {
-    check_card(card_path, passphrase, totp_code, unix_seconds)
+    let store = CardStore::open(card_path)?;
+    check_card_with_store(&store, passphrase, totp_code, unix_seconds)
         .context("card failed strict verification before compaction")?;
-    let mut card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
+    let unlocked = store.unlock(passphrase, totp_code, unix_seconds)?;
+    let mut card = CardRemote::from_unlocked_card(unlocked)?;
     let previous_generation = card.metadata.generation;
     // Segments referenced by direct objects or chunk records in the previous
     // generation (kept when --keep-previous is used).
@@ -2228,9 +2223,11 @@ pub fn rotate_card_key(
     unix_seconds: u64,
     new_kdf: crate::crypto::KdfConfig,
 ) -> Result<CardKeyRotationReport> {
-    check_card(card_path, passphrase, totp_code, unix_seconds)
+    let store = CardStore::open(card_path)?;
+    check_card_with_store(&store, passphrase, totp_code, unix_seconds)
         .context("card failed strict verification before key rotation")?;
-    let mut card = CardRemote::open(card_path, passphrase, totp_code, unix_seconds)?;
+    let unlocked = store.unlock(passphrase, totp_code, unix_seconds)?;
+    let mut card = CardRemote::from_unlocked_card(unlocked)?;
     let repo_id = card.metadata.repo_id.clone();
     let old_data_key = card.data_key.clone();
     let device_slots_removed = card.envelope.device_slots.len();
@@ -2506,7 +2503,15 @@ pub fn check_card(
     unix_seconds: u64,
 ) -> Result<CardCheckReport> {
     let store = CardStore::open(card_path)?;
+    check_card_with_store(&store, passphrase, totp_code, unix_seconds)
+}
 
+fn check_card_with_store(
+    store: &CardStore,
+    passphrase: &str,
+    totp_code: &str,
+    unix_seconds: u64,
+) -> Result<CardCheckReport> {
     // Both key envelope copies must independently parse and match.
     let mut envelopes = Vec::new();
     for name in [KEY_FILE_A, KEY_FILE_B] {

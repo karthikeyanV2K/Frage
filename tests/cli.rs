@@ -175,6 +175,8 @@ fn cli_compact_command_rewrites_card() {
     local.commit("cli compact smoke", "alice").unwrap();
     let pushed = push_repository(&mut local, &card.path, PASSPHRASE, &code, now_unix()).unwrap();
     assert_eq!(pushed.generation, 2);
+    // Release the file-mode card lock before invoking a separate CLI process.
+    drop(card_store);
 
     let code = totp::code_at(&secret[..], now_unix()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_frage"))
@@ -391,6 +393,8 @@ fn cli_recovery_passphrase_and_device_enrollment_flow() {
     assert_eq!(store.envelope.device_slots.len(), 1);
     assert_eq!(store.envelope.device_slots[0].label, "cli-laptop");
     let slot_id = store.envelope.device_slots[0].id.clone();
+    // Release the file-mode card lock before invoking separate CLI processes.
+    drop(store);
 
     let (ok, stdout, stderr) = run_frage(
         &["device", "list", &card_s],
@@ -919,4 +923,86 @@ fn cli_format_validation_and_device_guards() {
 
     assert!(!container.exists());
     assert!(!root.path.join("FRAGE").exists());
+}
+
+#[test]
+fn cli_format_preflight_rejects_existing_targets_before_totp() {
+    let root = TempDir::new("cli-format-preflight");
+    let state = TempDir::new("cli-format-preflight-state");
+
+    // Existing non-empty file-mode repository.
+    let file_card = root.path.join("existing-card");
+    let file_repo = file_card.join("FRAGE");
+    fs::create_dir_all(&file_repo).unwrap();
+    let marker = file_repo.join("marker.txt");
+    fs::write(&marker, b"keep").unwrap();
+    let (ok, stdout, stderr) = run_frage(
+        &["format", file_card.to_str().unwrap(), "--mode", "file"],
+        &[],
+        &state.path,
+    );
+    assert!(!ok, "existing file-mode target should be refused");
+    assert!(
+        stderr.contains("already exists") || stderr.contains("not empty"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("Frage first-time TOTP enrollment") && !stdout.contains("Secret:"),
+        "credentials/TOTP must not be shown before preflight fails; stdout: {stdout}"
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"keep");
+
+    // Existing raw image target.
+    let raw_image = root.path.join("existing.FRAGE.img");
+    fs::write(&raw_image, b"keep raw").unwrap();
+    let (ok, stdout, stderr) = run_frage(
+        &["format", raw_image.to_str().unwrap(), "--mode", "raw"],
+        &[],
+        &state.path,
+    );
+    assert!(!ok, "existing raw target should be refused");
+    assert!(stderr.contains("already exists"), "stderr: {stderr}");
+    assert!(
+        !stdout.contains("Frage first-time TOTP enrollment") && !stdout.contains("Secret:"),
+        "credentials/TOTP must not be shown before raw preflight fails; stdout: {stdout}"
+    );
+    assert_eq!(fs::read(&raw_image).unwrap(), b"keep raw");
+
+    // Existing block container target.
+    let block_image = root.path.join("existing.FRAGE.blk");
+    fs::write(&block_image, b"keep block").unwrap();
+    let (ok, stdout, stderr) = run_frage(
+        &["format", block_image.to_str().unwrap(), "--mode", "block"],
+        &[],
+        &state.path,
+    );
+    assert!(!ok, "existing block target should be refused");
+    assert!(stderr.contains("already exists"), "stderr: {stderr}");
+    assert!(
+        !stdout.contains("Frage first-time TOTP enrollment") && !stdout.contains("Secret:"),
+        "credentials/TOTP must not be shown before block preflight fails; stdout: {stdout}"
+    );
+    assert_eq!(fs::read(&block_image).unwrap(), b"keep block");
+
+    // Too-small block capacity fails before any enrollment output.
+    let tiny = root.path.join("tiny.FRAGE.blk");
+    let (ok, stdout, stderr) = run_frage(
+        &[
+            "format",
+            tiny.to_str().unwrap(),
+            "--mode",
+            "block",
+            "--preallocate-mib",
+            "0",
+        ],
+        &[],
+        &state.path,
+    );
+    assert!(!ok, "zero capacity should be refused");
+    assert!(stderr.contains("too small"), "stderr: {stderr}");
+    assert!(
+        !stdout.contains("Frage first-time TOTP enrollment") && !stdout.contains("Secret:"),
+        "credentials/TOTP must not be shown before capacity preflight fails; stdout: {stdout}"
+    );
+    assert!(!tiny.exists());
 }

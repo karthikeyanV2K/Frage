@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -38,6 +39,10 @@ const EXPORT_JOURNAL_MAGIC: &str = "FRAGEJRN1";
 pub struct RawImage {
     image_path: PathBuf,
     work_dir: PathBuf,
+    /// True until this handle successfully creates a brand-new image. While
+    /// true, export must never back up or replace an image that appears at
+    /// the target path after staging began.
+    is_new: AtomicBool,
     _lock: LockFile,
 }
 
@@ -71,10 +76,17 @@ impl RawImage {
         let raw = Arc::new(Self {
             image_path: image_path.to_path_buf(),
             work_dir: create_work_dir()?,
+            is_new: AtomicBool::new(false),
             _lock: lock,
         });
         raw.extract()?;
         Ok(raw)
+    }
+
+    /// Validate a new raw image target without creating files or prompting
+    /// for credentials.
+    pub fn preflight_create_target(image_path: &Path) -> Result<()> {
+        validate_image_target(image_path, true)
     }
 
     /// Create an empty temporary working tree for a new raw image. The caller
@@ -97,6 +109,7 @@ impl RawImage {
         Ok(Arc::new(Self {
             image_path: image_path.to_path_buf(),
             work_dir: create_work_dir()?,
+            is_new: AtomicBool::new(true),
             _lock: lock,
         }))
     }
@@ -111,6 +124,19 @@ impl RawImage {
         // Clean any leftovers from an earlier interrupted attempt before this
         // export starts. The sidecar lock is already held.
         recover_pending_export(&self.image_path)?;
+        let first_publication = self.is_new.load(Ordering::SeqCst);
+        if first_publication && self.image_path.exists() {
+            bail!(
+                "{} already exists; refusing to initialize over it",
+                self.image_path.display()
+            );
+        }
+        if !first_publication && !self.image_path.is_file() {
+            bail!(
+                "raw image {} no longer exists or is not a regular file; refusing to recreate it",
+                self.image_path.display()
+            );
+        }
         let parent = self.image_path.parent().unwrap_or_else(|| Path::new("."));
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -126,6 +152,13 @@ impl RawImage {
         let backup_name = format!("{file_name}.bak");
         let backup_path = parent.join(&backup_name);
         let journal_path = parent.join(format!("{file_name}.journal"));
+        if first_publication && backup_path.exists() {
+            bail!(
+                "unexpected raw backup {} next to new target {}; refusing to touch it",
+                backup_path.display(),
+                self.image_path.display()
+            );
+        }
 
         let result = (|| -> Result<()> {
             {
@@ -148,14 +181,28 @@ impl RawImage {
                 .context("read-back verification of temporary raw image failed")?;
             let new_hash = file_hash_hex(&temp_path)?;
 
-            let had_existing = self.image_path.is_file();
-            if self.image_path.exists() && !had_existing {
+            let had_existing = !first_publication;
+            if first_publication {
+                if self.image_path.exists() {
+                    bail!(
+                        "{} already exists; refusing to initialize over it",
+                        self.image_path.display()
+                    );
+                }
+                if backup_path.exists() {
+                    bail!(
+                        "unexpected raw backup {} next to new target {}; refusing to touch it",
+                        backup_path.display(),
+                        self.image_path.display()
+                    );
+                }
+            } else if !self.image_path.is_file() {
                 bail!(
-                    "raw image target {} is not a regular file",
+                    "raw image {} no longer exists or is not a regular file; refusing to recreate it",
                     self.image_path.display()
                 );
             }
-            if backup_path.exists() {
+            if backup_path.exists() && had_existing {
                 let _ = fs::remove_file(&backup_path);
             }
             let journal = ExportJournal {
@@ -170,6 +217,24 @@ impl RawImage {
                 &journal_path,
                 &serde_json::to_vec_pretty(&journal).context("encoding raw export journal")?,
             )?;
+
+            // Re-check immediately before promotion. A new-image export must
+            // never move or replace a target that appeared meanwhile.
+            if first_publication {
+                if self.image_path.exists() || backup_path.exists() {
+                    let _ = fs::remove_file(&journal_path);
+                    bail!(
+                        "raw image target {} appeared while exporting; refusing to replace it",
+                        self.image_path.display()
+                    );
+                }
+            } else if !self.image_path.is_file() {
+                let _ = fs::remove_file(&journal_path);
+                bail!(
+                    "raw image {} disappeared while exporting; refusing to recreate it",
+                    self.image_path.display()
+                );
+            }
 
             if had_existing {
                 fs::rename(&self.image_path, &backup_path).with_context(|| {
@@ -210,6 +275,9 @@ impl RawImage {
                 let _ = fs::remove_file(&backup_path);
             }
             let _ = fs::remove_file(&journal_path);
+            if first_publication {
+                self.is_new.store(false, Ordering::SeqCst);
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -607,18 +675,76 @@ fn recover_pending_export(image_path: &Path) -> Result<()> {
             );
         }
         let temp_path = parent.join(&journal.temp_name);
-        let image_exists = image_path.is_file();
-        let promoted_ok = image_exists
+        let temp_valid = temp_path.is_file()
+            && file_hash_hex(&temp_path).ok().as_deref() == Some(journal.new_hash.as_str())
+            && verify_archive_file(&temp_path).is_ok();
+        let image_present = image_path.exists();
+        let image_valid_archive = image_path.is_file() && verify_archive_file(image_path).is_ok();
+        let image_is_promoted = image_path.is_file()
             && file_hash_hex(image_path).ok().as_deref() == Some(journal.new_hash.as_str())
             && verify_archive_file(image_path).is_ok();
-        if promoted_ok {
+
+        if !journal.had_existing {
+            // A new-image export did not have an old image to back up. An
+            // unexpected backup may belong to something else: refuse rather
+            // than deleting or restoring it.
+            if backup_path.exists() {
+                bail!(
+                    "interrupted new raw export for {} has an unexpected backup {}; inspect and reconcile it manually (journal {})",
+                    image_path.display(),
+                    backup_path.display(),
+                    journal_path.display()
+                );
+            }
+            if image_is_promoted {
+                let _ = fs::remove_file(&temp_path);
+                let _ = fs::remove_file(&journal_path);
+                return Ok(());
+            }
+            if image_present {
+                bail!(
+                    "interrupted new raw export for {} found an unexpected existing target; refusing to overwrite it (journal {})",
+                    image_path.display(),
+                    journal_path.display()
+                );
+            }
+            if temp_valid {
+                fs::rename(&temp_path, image_path).with_context(|| {
+                    format!(
+                        "completing interrupted raw image publication {}",
+                        image_path.display()
+                    )
+                })?;
+                let _ = fs::remove_file(&journal_path);
+                return Ok(());
+            }
+            bail!(
+                "interrupted raw export for {} could not be recovered safely (journal {}); inspect temporary files and remove the journal after reconciliation",
+                image_path.display(),
+                journal_path.display()
+            );
+        }
+
+        // Existing-image export: only restore a structurally verified backup,
+        // and only promote a verified temporary image when the target itself
+        // is absent. Never overwrite an unexpected existing target.
+        let backup_valid = backup_path.is_file() && verify_archive_file(&backup_path).is_ok();
+        if image_is_promoted {
             let _ = fs::remove_file(&backup_path);
             let _ = fs::remove_file(&temp_path);
             let _ = fs::remove_file(&journal_path);
             return Ok(());
         }
-        if backup_path.is_file() {
-            if image_exists {
+        if backup_valid {
+            if image_present {
+                if !image_path.is_file() {
+                    bail!(
+                        "interrupted raw export for {} has a non-file target {}; inspect it manually (journal {})",
+                        image_path.display(),
+                        image_path.display(),
+                        journal_path.display()
+                    );
+                }
                 fs::remove_file(image_path).with_context(|| {
                     format!(
                         "removing failed raw image {} while restoring backup",
@@ -637,26 +763,29 @@ fn recover_pending_export(image_path: &Path) -> Result<()> {
             let _ = fs::remove_file(&journal_path);
             return Ok(());
         }
-        if image_exists && verify_archive_file(image_path).is_ok() {
+        if image_valid_archive {
             let _ = fs::remove_file(&temp_path);
+            if backup_path.exists() && backup_path.is_file() {
+                let _ = fs::remove_file(&backup_path);
+            }
             let _ = fs::remove_file(&journal_path);
             return Ok(());
         }
-        if temp_path.is_file()
-            && file_hash_hex(&temp_path).ok().as_deref() == Some(journal.new_hash.as_str())
-            && verify_archive_file(&temp_path).is_ok()
-        {
+        if !image_present && temp_valid {
             fs::rename(&temp_path, image_path).with_context(|| {
                 format!(
                     "completing interrupted raw image publication {}",
                     image_path.display()
                 )
             })?;
+            if backup_path.exists() && backup_path.is_file() {
+                let _ = fs::remove_file(&backup_path);
+            }
             let _ = fs::remove_file(&journal_path);
             return Ok(());
         }
         bail!(
-            "interrupted raw export for {} could not be recovered safely (journal {}); restore a backup or remove the journal after inspection",
+            "interrupted raw export for {} could not be recovered safely (journal {}); restore a verified backup or remove the journal after inspection",
             image_path.display(),
             journal_path.display()
         );
@@ -971,5 +1100,114 @@ mod tests {
         assert!(!stale_temp.exists());
         drop(reopened);
         assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn raw_new_export_refuses_target_that_appears_after_staging() {
+        let (dir, image) = temp_path("raw-new-race");
+        let raw = RawImage::create_staging(&image).unwrap();
+        fs::write(raw.work_dir().join("notes.txt"), b"new").unwrap();
+        fs::write(&image, b"intruder").unwrap();
+        let err = raw.export().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already exists"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&image).unwrap(), b"intruder");
+        assert!(!dir.path.join("card.FRAGE.img.bak").exists());
+        assert!(!dir.path.join("card.FRAGE.img.journal").exists());
+        let stray_temps: Vec<String> = fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(stray_temps.is_empty(), "unexpected temps: {stray_temps:?}");
+    }
+
+    #[test]
+    fn raw_recovery_refuses_verified_temp_over_existing_invalid_target() {
+        let (dir, image) = temp_path("raw-recover-invalid-target");
+        let new_bytes = build_image_bytes(&dir.path, "new.img", &[("notes.txt", b"new")]);
+        let temp_name = ".card.FRAGE.img.tmp-aaaaaaaa";
+        let temp_path = dir.path.join(temp_name);
+        fs::write(&temp_path, &new_bytes).unwrap();
+        fs::write(&image, b"some other file").unwrap();
+        let journal_path = dir.path.join("card.FRAGE.img.journal");
+        let journal = ExportJournal {
+            magic: EXPORT_JOURNAL_MAGIC.to_string(),
+            temp_name: temp_name.to_string(),
+            backup_name: "card.FRAGE.img.bak".to_string(),
+            new_hash: blake3::hash(&new_bytes).to_hex().to_string(),
+            had_existing: false,
+            created_at: now_unix(),
+        };
+        fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        let err = RawImage::open_existing(&image).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected existing target"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&image).unwrap(), b"some other file");
+        assert!(temp_path.exists());
+        assert!(journal_path.exists());
+    }
+
+    #[test]
+    fn raw_recovery_completes_verified_temp_when_target_absent() {
+        let (dir, image) = temp_path("raw-recover-absent-target");
+        let new_bytes = build_image_bytes(&dir.path, "new.img", &[("notes.txt", b"new")]);
+        let temp_name = ".card.FRAGE.img.tmp-bbbbbbbb";
+        let temp_path = dir.path.join(temp_name);
+        fs::write(&temp_path, &new_bytes).unwrap();
+        let journal_path = dir.path.join("card.FRAGE.img.journal");
+        let journal = ExportJournal {
+            magic: EXPORT_JOURNAL_MAGIC.to_string(),
+            temp_name: temp_name.to_string(),
+            backup_name: "card.FRAGE.img.bak".to_string(),
+            new_hash: blake3::hash(&new_bytes).to_hex().to_string(),
+            had_existing: false,
+            created_at: now_unix(),
+        };
+        fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        let reopened = RawImage::open_existing(&image).unwrap();
+        assert_eq!(
+            fs::read(reopened.work_dir().join("notes.txt")).unwrap(),
+            b"new"
+        );
+        drop(reopened);
+        assert!(!temp_path.exists());
+        assert!(!journal_path.exists());
+        assert_eq!(fs::read(&image).unwrap(), new_bytes);
+    }
+
+    #[test]
+    fn raw_recovery_refuses_unexpected_backup_for_new_export() {
+        let (dir, image) = temp_path("raw-recover-new-backup");
+        let new_bytes = build_image_bytes(&dir.path, "new.img", &[("notes.txt", b"new")]);
+        let temp_name = ".card.FRAGE.img.tmp-cccccccc";
+        let temp_path = dir.path.join(temp_name);
+        fs::write(&temp_path, &new_bytes).unwrap();
+        let backup_path = dir.path.join("card.FRAGE.img.bak");
+        fs::write(&backup_path, b"unexpected backup").unwrap();
+        let journal_path = dir.path.join("card.FRAGE.img.journal");
+        let journal = ExportJournal {
+            magic: EXPORT_JOURNAL_MAGIC.to_string(),
+            temp_name: temp_name.to_string(),
+            backup_name: "card.FRAGE.img.bak".to_string(),
+            new_hash: blake3::hash(&new_bytes).to_hex().to_string(),
+            had_existing: false,
+            created_at: now_unix(),
+        };
+        fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        let err = RawImage::open_existing(&image).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected backup"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!image.exists());
+        assert_eq!(fs::read(&backup_path).unwrap(), b"unexpected backup");
+        assert!(temp_path.exists());
+        assert!(journal_path.exists());
     }
 }

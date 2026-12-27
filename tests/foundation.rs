@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use frage::crypto::KdfConfig;
 use frage::envelope::{KeyEnvelope, KEY_FILE_A, KEY_FILE_B};
+use frage::lock::{self, LockFile, LockOptions};
+use frage::remote::CardRemote;
 use frage::store::CardStore;
 use frage::totp;
 use frage::util::{now_unix, random_hex, FORMAT};
@@ -158,5 +160,54 @@ fn different_pc_state_dir_has_no_session_until_unlock() {
         frage::session::verify_session(&other_pc.root, &created.token, 101)
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn file_mode_lock_is_held_for_card_lifecycle_and_blocks_other_threads() {
+    let card = TempCard::new("file-lock-lifecycle");
+    let secret = totp::generate_secret();
+    let now = now_unix();
+    let store =
+        CardStore::initialize(&card.root, PASSPHRASE, &*secret, KdfConfig::for_tests()).unwrap();
+    let repo_dir = store.repo_dir.clone();
+    let lock_path = lock::file_lock_path(&repo_dir);
+    assert!(lock_path.is_file(), "initialize must create the card lock");
+
+    // Same-thread open is re-entrant while the initializer still holds the
+    // lock, and the opened store takes over ownership of it.
+    let reopened = CardStore::open(&card.root).unwrap();
+    drop(store);
+    assert!(lock_path.is_file(), "open must keep the card lock held");
+
+    // CardRemote retains the lock even after its source store is dropped.
+    let code = totp::code_at(&secret[..], now).unwrap();
+    let remote = CardRemote::open(&card.root, PASSPHRASE, &code, now).unwrap();
+    drop(reopened);
+    assert!(
+        lock_path.is_file(),
+        "CardRemote must hold the file-mode lock"
+    );
+
+    // Another thread cannot acquire the same file-mode lock.
+    let conflict_path = lock_path.clone();
+    let error = std::thread::spawn(move || {
+        let lock = LockFile::acquire_with_options(&conflict_path, &LockOptions::immediate());
+        match lock {
+            Ok(_) => panic!("another thread acquired a held file-mode lock"),
+            Err(err) => format!("{err:#}"),
+        }
+    })
+    .join()
+    .unwrap();
+    assert!(
+        error.contains("another thread"),
+        "unexpected conflict error: {error}"
+    );
+
+    drop(remote);
+    assert!(
+        !lock_path.exists(),
+        "lock must be removed when the last file-mode handle drops"
     );
 }

@@ -101,7 +101,13 @@ pub fn file_lock_path(target: &Path) -> PathBuf {
 /// files next to them, so the lock lives in the per-user temp directory and is
 /// keyed by a hash of the normalized device path.
 pub fn device_lock_path(target: &Path) -> PathBuf {
-    let normalized = target.to_string_lossy().to_lowercase();
+    let text = target.to_string_lossy();
+    // Windows device paths are case-insensitive; Unix device paths are not, so
+    // only normalize case on Windows.
+    #[cfg(windows)]
+    let normalized = text.to_lowercase();
+    #[cfg(not(windows))]
+    let normalized = text.into_owned();
     let hash = blake3::hash(normalized.as_bytes()).to_hex();
     std::env::temp_dir().join(format!("frage-device-{}.lock", &hash[..16]))
 }
@@ -109,11 +115,13 @@ pub fn device_lock_path(target: &Path) -> PathBuf {
 /// Resolve a lock path into a stable absolute-ish key for the process
 /// registry. Parent directories are canonicalized when they exist.
 fn normalize_lock_path(path: &Path) -> PathBuf {
-    if let Some(parent) = path.parent() {
-        if let Ok(canonical) = fs::canonicalize(parent) {
-            if let Some(name) = path.file_name() {
-                return canonical.join(name);
-            }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(canonical) = fs::canonicalize(parent) {
+        if let Some(name) = path.file_name() {
+            return canonical.join(name);
         }
     }
     path.to_path_buf()
@@ -349,19 +357,35 @@ fn process_is_alive(pid: u32) -> Option<bool> {
 }
 
 #[cfg(windows)]
+fn classify_open_process_error(error: u32) -> Option<bool> {
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    match error {
+        // No process with that PID exists.
+        ERROR_INVALID_PARAMETER => Some(false),
+        // Access denied means the process exists but cannot be queried; do not
+        // treat it as dead. Unknown errors are also treated conservatively.
+        ERROR_ACCESS_DENIED => None,
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
 fn process_is_alive(pid: u32) -> Option<bool> {
     type Handle = *mut std::ffi::c_void;
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
         fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
+        fn GetLastError() -> u32;
     }
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return Some(false);
+        if handle.is_null() || handle == !0usize as Handle {
+            let error = GetLastError();
+            return classify_open_process_error(error);
         }
         let mut code = 0u32;
         let ok = GetExitCodeProcess(handle, &mut code);
@@ -519,6 +543,27 @@ mod tests {
         assert_eq!(file_lock, dir.path.join("card.FRAGE.img.FRAGE.lock"));
         let dev_a = device_lock_path(Path::new(r"\\.\PhysicalDrive9"));
         let dev_b = device_lock_path(Path::new(r"\\.\physicaldrive9"));
+        #[cfg(windows)]
         assert_eq!(dev_a, dev_b);
+        #[cfg(not(windows))]
+        assert_ne!(dev_a, dev_b);
+        // Unix paths that differ only by case must not share a device lock.
+        let unix_a = device_lock_path(Path::new("/dev/sda"));
+        let unix_b = device_lock_path(Path::new("/dev/SDA"));
+        #[cfg(unix)]
+        assert_ne!(unix_a, unix_b);
+        let _ = (dev_a, dev_b, unix_a, unix_b);
+    }
+
+    #[test]
+    fn process_liveness_checks_current_and_fake_pids() {
+        assert_eq!(process_is_alive(std::process::id()), Some(true));
+        assert_eq!(process_is_alive(4_294_967_290), Some(false));
+        #[cfg(windows)]
+        {
+            assert_eq!(classify_open_process_error(87), Some(false));
+            assert_eq!(classify_open_process_error(5), None);
+            assert_eq!(classify_open_process_error(1234), None);
+        }
     }
 }

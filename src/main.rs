@@ -715,6 +715,22 @@ fn cmd_format(
         bail!("--mode device requires an explicit non-zero --preallocate-mib capacity");
     }
 
+    // Preflight the target before prompting for or displaying credentials.
+    // These checks are read-only and never create repository files.
+    match mode {
+        "file" => {
+            CardStore::preflight_initialize_file(&path)?;
+        }
+        "raw" => {
+            frage::raw::RawImage::preflight_create_target(&path)?;
+        }
+        "block" => {
+            frage::block::BlockContainer::preflight_create_target(&path, preallocate_mib)?;
+        }
+        "device" => {}
+        _ => unreachable!(),
+    }
+
     let device_info = if mode == "device" {
         Some(frage::device::inspect_device(&path)?)
     } else {
@@ -747,6 +763,18 @@ fn cmd_format(
         Some(info) => Some(confirm_device_token(info)?),
         None => None,
     };
+    if mode == "device" {
+        let capacity_mib =
+            preallocate_mib.ok_or_else(|| anyhow!("device mode requires --preallocate-mib"))?;
+        let token = device_token
+            .as_deref()
+            .ok_or_else(|| anyhow!("missing device confirmation token"))?;
+        let authorized =
+            frage::device::authorize_new_container(&path, capacity_mib, Some(token), force_claim)?;
+        if let Some(info) = &device_info {
+            info.ensure_matches(&authorized)?;
+        }
+    }
 
     let passphrase = read_new_passphrase()?;
     let secret = totp::generate_secret();

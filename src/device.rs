@@ -99,6 +99,34 @@ impl DeviceInfo {
     pub fn size_mib(&self) -> u64 {
         self.size_bytes / (1024 * 1024)
     }
+
+    /// Verify that a freshly probed device identity matches this expected
+    /// identity exactly (path, size, model, serial and fingerprint).
+    pub fn ensure_matches(&self, current: &DeviceInfo) -> Result<()> {
+        if self != current {
+            bail!(
+                "device identity changed for {}: expected path={} size={} model='{}' serial='{}' fingerprint={}; got path={} size={} model='{}' serial='{}' fingerprint={}",
+                self.path.display(),
+                self.normalized_path,
+                self.size_bytes,
+                self.model,
+                self.serial,
+                self.fingerprint,
+                current.normalized_path,
+                current.size_bytes,
+                current.model,
+                current.serial,
+                current.fingerprint
+            );
+        }
+        Ok(())
+    }
+
+    /// Re-probe the device and refuse to continue if its identity changed.
+    pub fn verify_current(&self) -> Result<()> {
+        let current = inspect_device(&self.path)?;
+        self.ensure_matches(&current)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -408,47 +436,42 @@ mod windows {
         }
         loop {
             let volume = wide_path_to_string(&buffer);
-            if let Some(handle) = open_volume(&volume) {
-                let mut output = vec![0u8; 1024];
-                match ioctl(
-                    handle,
-                    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                    None,
-                    &mut output,
-                ) {
-                    Ok(returned) if returned >= 8 => {
-                        let count = u32::from_le_bytes(output[0..4].try_into().unwrap()) as usize;
-                        if count > 64 {
-                            unsafe {
-                                CloseHandle(handle);
-                            }
-                            bail!("Windows volume reports an unreasonable disk extent count ({count})");
-                        }
-                        for index in 0..count {
-                            let offset = 8 + index * 24;
-                            if offset + 4 <= output.len() {
-                                let disk = u32::from_le_bytes(
-                                    output[offset..offset + 4].try_into().unwrap(),
-                                );
-                                disks.push(disk);
-                            }
-                        }
+            let handle = match open_volume(&volume) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    unsafe {
+                        FindVolumeClose(find);
                     }
-                    Ok(_) => {}
-                    Err(err) if err == ERROR_MORE_DATA => {
-                        unsafe {
-                            CloseHandle(handle);
-                        }
-                        bail!("Windows volume has too many disk extents to verify safely");
-                    }
-                    Err(_) => {
-                        // Some virtual/optical volumes cannot report disk
-                        // extents; ignore them rather than treating them as
-                        // mounted on our target.
-                    }
+                    bail!(
+                        "could not open Windows volume {volume} while checking for mounted filesystems (error {err}); refusing device operation"
+                    );
                 }
-                unsafe {
-                    CloseHandle(handle);
+            };
+            let mut output = vec![0u8; 1024];
+            let parsed = match ioctl(
+                handle,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                None,
+                &mut output,
+            ) {
+                Ok(returned) => parse_disk_extents(&output, returned),
+                Err(err) if err == ERROR_MORE_DATA => Err(anyhow!(
+                    "Windows volume {volume} has too many disk extents to verify safely (error {err})"
+                )),
+                Err(err) => Err(anyhow!(
+                    "could not query disk extents for Windows volume {volume} (error {err}); refusing device operation"
+                )),
+            };
+            unsafe {
+                CloseHandle(handle);
+            }
+            match parsed {
+                Ok(volume_disks) => disks.extend(volume_disks),
+                Err(err) => {
+                    unsafe {
+                        FindVolumeClose(find);
+                    }
+                    return Err(err);
                 }
             }
             let more = unsafe { FindNextVolumeW(find, buffer.as_mut_ptr(), buffer.len() as u32) };
@@ -471,6 +494,52 @@ mod windows {
         Ok(disks)
     }
 
+    /// Parse a `VOLUME_DISK_EXTENTS` buffer after a successful
+    /// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` call. Rejects truncated,
+    /// zero-extent, oversized or out-of-bounds responses instead of silently
+    /// dropping extents.
+    pub(super) fn parse_disk_extents(output: &[u8], returned: u32) -> Result<Vec<u32>> {
+        const HEADER_LEN: usize = 8;
+        const EXTENT_LEN: usize = 24;
+        const MAX_EXTENTS: usize = 64;
+        let returned = returned as usize;
+        if returned < HEADER_LEN || returned > output.len() {
+            bail!(
+                "Windows volume disk-extent response length {returned} is invalid for a {}-byte buffer",
+                output.len()
+            );
+        }
+        let count = u32::from_le_bytes(output[0..4].try_into().unwrap()) as usize;
+        if count == 0 {
+            bail!("Windows volume reported zero disk extents");
+        }
+        if count > MAX_EXTENTS {
+            bail!("Windows volume reported an unreasonable disk extent count ({count})");
+        }
+        let required = count
+            .checked_mul(EXTENT_LEN)
+            .and_then(|value| value.checked_add(HEADER_LEN))
+            .ok_or_else(|| anyhow!("Windows volume disk extent size overflow"))?;
+        if returned < required || required > output.len() {
+            bail!(
+                "Windows volume disk-extent response is truncated: need {required} bytes for {count} extents, got {returned} bytes in a {}-byte buffer",
+                output.len()
+            );
+        }
+        let mut disks = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = HEADER_LEN + index * EXTENT_LEN;
+            let disk = u32::from_le_bytes(output[offset..offset + 4].try_into().unwrap());
+            let extent_length =
+                u64::from_le_bytes(output[offset + 16..offset + 24].try_into().unwrap());
+            if extent_length == 0 {
+                bail!("Windows volume reported a zero-length disk extent");
+            }
+            disks.push(disk);
+        }
+        Ok(disks)
+    }
+
     fn wide_path_to_string(buffer: &[u16]) -> String {
         let len = buffer
             .iter()
@@ -479,7 +548,7 @@ mod windows {
         String::from_utf16_lossy(&buffer[..len])
     }
 
-    fn open_volume(volume: &str) -> Option<Handle> {
+    fn open_volume(volume: &str) -> std::result::Result<Handle, u32> {
         let wide: Vec<u16> = volume.encode_utf16().chain(std::iter::once(0)).collect();
         let handle = unsafe {
             CreateFileW(
@@ -493,9 +562,9 @@ mod windows {
             )
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            None
+            Err(unsafe { GetLastError() })
         } else {
-            Some(handle)
+            Ok(handle)
         }
     }
 
@@ -633,11 +702,53 @@ fn unix_probe(parsed: &ParsedDevicePath, path: &Path) -> Result<(u64, String, St
     Ok((size_bytes, model, serial))
 }
 
+/// Return true when `candidate` is the same device path as `base` or a
+/// partition of it. Handles both plain trailing digits (`/dev/sda1`) and
+/// `p`-prefixed partition suffixes used when the parent name ends in a digit
+/// (`/dev/nvme0n1p1`, `/dev/mmcblk0p1`).
+#[cfg(any(unix, test))]
+fn is_same_or_partition_of(base: &str, candidate: &str) -> bool {
+    if base == candidate {
+        return true;
+    }
+    let Some(suffix) = candidate.strip_prefix(base) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return false;
+    }
+    if suffix.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if base
+        .chars()
+        .last()
+        .map(|c| c.is_ascii_digit())
+        .unwrap_or(false)
+    {
+        if let Some(digits) = suffix.strip_prefix('p') {
+            return !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit());
+        }
+    }
+    false
+}
+
 #[cfg(unix)]
 fn ensure_unix_not_mounted(original: &str, canonical: &str) -> Result<()> {
     let mounts = match fs::read_to_string("/proc/mounts") {
         Ok(text) => text,
-        Err(_) => return Ok(()),
+        Err(err) => {
+            #[cfg(target_os = "linux")]
+            bail!(
+                "refusing device target {}: could not read /proc/mounts to verify the device is not mounted ({err})",
+                original
+            );
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = err;
+                return Ok(());
+            }
+        }
     };
     for line in mounts.lines() {
         let Some(source) = line.split_whitespace().next() else {
@@ -646,15 +757,10 @@ fn ensure_unix_not_mounted(original: &str, canonical: &str) -> Result<()> {
         let source_canonical = fs::canonicalize(source)
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_else(|_| source.to_string());
-        if source == original
-            || source == canonical
-            || source_canonical == canonical
-            || source_canonical.starts_with(&format!("{canonical}"))
-                && source_canonical
-                    .chars()
-                    .nth(canonical.len())
-                    .map(|c| c.is_ascii_digit())
-                    .unwrap_or(false)
+        if is_same_or_partition_of(canonical, source)
+            || is_same_or_partition_of(canonical, &source_canonical)
+            || is_same_or_partition_of(original, source)
+            || is_same_or_partition_of(original, &source_canonical)
         {
             bail!(
                 "refusing device target {}: it (or one of its partitions) is mounted at a filesystem; unmount it first",
@@ -746,5 +852,75 @@ mod tests {
         let err = authorize_device(&path, Some("any token")).unwrap_err();
         assert!(format!("{err:#}").contains("refusing") || format!("{err:#}").contains("only"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_info_identity_mismatch_is_rejected() {
+        let info = DeviceInfo {
+            path: PathBuf::from(r"\\.\PhysicalDrive4"),
+            normalized_path: r"\\.\PhysicalDrive4".to_string(),
+            size_bytes: 32 * 1024 * 1024 * 1024,
+            model: "Disk Model".to_string(),
+            serial: "SERIAL-1".to_string(),
+            fingerprint: "abcdef0123456789".to_string(),
+        };
+        info.ensure_matches(&info).unwrap();
+        let mut changed = info.clone();
+        changed.serial = "SERIAL-2".to_string();
+        changed.fingerprint = "abcdef0123456780".to_string();
+        let err = info.ensure_matches(&changed).unwrap_err();
+        assert!(format!("{err:#}").contains("device identity changed"));
+        let mut changed_size = info.clone();
+        changed_size.size_bytes -= 4096;
+        assert!(info.ensure_matches(&changed_size).is_err());
+    }
+
+    #[test]
+    fn unix_partition_matching_handles_plain_and_p_suffixes() {
+        assert!(is_same_or_partition_of("/dev/sda", "/dev/sda"));
+        assert!(is_same_or_partition_of("/dev/sda", "/dev/sda1"));
+        assert!(is_same_or_partition_of("/dev/sda", "/dev/sda12"));
+        assert!(!is_same_or_partition_of("/dev/sda", "/dev/sdaa1"));
+        assert!(!is_same_or_partition_of("/dev/sda", "/dev/sdb1"));
+        assert!(!is_same_or_partition_of("/dev/sda", "/dev/sda1p"));
+        assert!(is_same_or_partition_of("/dev/nvme0n1", "/dev/nvme0n1p1"));
+        assert!(is_same_or_partition_of("/dev/nvme0n1", "/dev/nvme0n1p12"));
+        assert!(!is_same_or_partition_of("/dev/nvme0n1", "/dev/nvme0n1q1"));
+        assert!(is_same_or_partition_of("/dev/mmcblk0", "/dev/mmcblk0p1"));
+        assert!(!is_same_or_partition_of("/dev/mmcblk0", "/dev/mmcblk0q1"));
+        assert!(!is_same_or_partition_of("/dev/mmcblk0", "/dev/mmcblk0p"));
+        assert!(!is_same_or_partition_of("/dev/sda", "/dev/sdap1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_disk_extent_parser_rejects_truncated_and_zero_responses() {
+        fn buffer(extents: &[(u32, u64)]) -> Vec<u8> {
+            let mut out = vec![0u8; 8 + extents.len() * 24];
+            out[0..4].copy_from_slice(&(extents.len() as u32).to_le_bytes());
+            for (index, (disk, length)) in extents.iter().enumerate() {
+                let offset = 8 + index * 24;
+                out[offset..offset + 4].copy_from_slice(&disk.to_le_bytes());
+                out[offset + 16..offset + 24].copy_from_slice(&length.to_le_bytes());
+            }
+            out
+        }
+        let good = buffer(&[(3, 4096), (7, 8192)]);
+        let parsed = windows::parse_disk_extents(&good, good.len() as u32).unwrap();
+        assert_eq!(parsed, vec![3, 7]);
+        // Shorter reported length must fail instead of dropping the second extent.
+        assert!(windows::parse_disk_extents(&good, 32).is_err());
+        // Reported length larger than the buffer must fail.
+        assert!(windows::parse_disk_extents(&good[..40], 56).is_err());
+        // Zero extents are rejected.
+        let zero = buffer(&[]);
+        assert!(windows::parse_disk_extents(&zero, zero.len() as u32).is_err());
+        // Zero-length extents are rejected.
+        let zero_len = buffer(&[(1, 0)]);
+        assert!(windows::parse_disk_extents(&zero_len, zero_len.len() as u32).is_err());
+        // Unreasonable counts are rejected before reading entries.
+        let mut huge = vec![0u8; 8];
+        huge[0..4].copy_from_slice(&65u32.to_le_bytes());
+        assert!(windows::parse_disk_extents(&huge, huge.len() as u32).is_err());
     }
 }

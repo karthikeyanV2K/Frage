@@ -29,6 +29,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{open_bytes, seal_bytes, subkey, Sealed, KEY_LEN};
+use crate::device::DeviceInfo;
 use crate::envelope::{KEY_FILE_A, KEY_FILE_B};
 use crate::lock::{self, LockFile};
 use crate::util::{b64, b64_decode, hex, now_unix, random_bytes, random_hex, write_file_durable};
@@ -168,11 +169,35 @@ pub struct BlockContainer {
     force_claim: bool,
     initial_capacity_mib: Option<u64>,
     uuid: [u8; 16],
+    expected_device: Option<DeviceInfo>,
     _lock: LockFile,
     state: Mutex<Option<ContainerState>>,
 }
 
 impl BlockContainer {
+    /// Validate a new block-container file target and capacity without
+    /// creating files or prompting for credentials.
+    pub fn preflight_create_target(path: &Path, preallocate_mib: Option<u64>) -> Result<()> {
+        validate_block_file_target(path, true)?;
+        if let Some(mib) = preallocate_mib {
+            capacity_blocks_for_mib(mib)?;
+        }
+        Ok(())
+    }
+
+    /// Re-probe an explicitly confirmed physical device and check that its
+    /// identity is unchanged before reading or writing.
+    fn verify_expected_device(&self) -> Result<()> {
+        if let Some(expected) = &self.expected_device {
+            expected.verify_current().with_context(|| {
+                format!(
+                    "re-verifying physical device identity for {}",
+                    self.path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
     /// The container file/device path.
     pub fn path(&self) -> &Path {
         &self.path
@@ -215,6 +240,7 @@ impl BlockContainer {
             force_claim: false,
             initial_capacity_mib: preallocate_mib,
             uuid: random_bytes::<16>(),
+            expected_device: None,
             _lock: lock,
             state: Mutex::new(None),
         }))
@@ -224,19 +250,21 @@ impl BlockContainer {
     /// have already passed the explicit device safety/confirmation checks in
     /// [`crate::device::authorize_new_container`].
     pub(crate) fn create_staging_device(
-        path: &Path,
+        info: &DeviceInfo,
         capacity_mib: u64,
         force_claim: bool,
     ) -> Result<Arc<Self>> {
+        info.verify_current()?;
         capacity_blocks_for_mib(capacity_mib)?;
-        let lock = LockFile::acquire(&lock::device_lock_path(path))?;
+        let lock = LockFile::acquire(&lock::device_lock_path(&info.path))?;
         Ok(Arc::new(Self {
-            path: path.to_path_buf(),
+            path: info.path.clone(),
             work_dir: create_container_work_dir()?,
             is_device: true,
             force_claim,
             initial_capacity_mib: Some(capacity_mib),
             uuid: random_bytes::<16>(),
+            expected_device: Some(info.clone()),
             _lock: lock,
             state: Mutex::new(None),
         }))
@@ -261,6 +289,7 @@ impl BlockContainer {
             force_claim: false,
             initial_capacity_mib: None,
             uuid: header.uuid,
+            expected_device: None,
             _lock: lock,
             state: Mutex::new(None),
         });
@@ -269,16 +298,18 @@ impl BlockContainer {
     }
 
     /// Open an existing container on an explicitly confirmed device.
-    pub(crate) fn open_existing_device(path: &Path) -> Result<Arc<Self>> {
-        let lock = LockFile::acquire(&lock::device_lock_path(path))?;
-        let header = read_bootstrap_header(path)?;
+    pub(crate) fn open_existing_device(info: &DeviceInfo) -> Result<Arc<Self>> {
+        info.verify_current()?;
+        let lock = LockFile::acquire(&lock::device_lock_path(&info.path))?;
+        let header = read_bootstrap_header(&info.path)?;
         let container = Arc::new(Self {
-            path: path.to_path_buf(),
+            path: info.path.clone(),
             work_dir: create_container_work_dir()?,
             is_device: true,
             force_claim: false,
             initial_capacity_mib: None,
             uuid: header.uuid,
+            expected_device: Some(info.clone()),
             _lock: lock,
             state: Mutex::new(None),
         });
@@ -323,6 +354,7 @@ impl BlockContainer {
     /// Decrypt and verify the container into the private working tree using
     /// the unlocked repository data key.
     pub fn unpack_with_key(&self, data_key: &[u8; KEY_LEN], expected_repo_id: &str) -> Result<()> {
+        self.verify_expected_device()?;
         {
             let guard = self
                 .state
@@ -356,6 +388,7 @@ impl BlockContainer {
                         .is_ok()
                     && (record.payload.generation > payload.generation || record.payload != payload)
                 {
+                    self.verify_expected_device()?;
                     let block = encode_superblock(&self.uuid, &record.payload, data_key)?;
                     write_block_at(&mut file, SUPERBLOCK_A_BLOCK, &block, true)?;
                     write_block_at(&mut file, SUPERBLOCK_B_BLOCK, &block, true)?;
@@ -379,8 +412,9 @@ impl BlockContainer {
         }
 
         // Re-load the best authenticated superblock after any replay.
-        let (best_header, best_payload) =
+        let (_, best_payload) =
             load_best_superblock(&mut file, &self.uuid, data_key, expected_repo_id)?;
+        validate_payload_bounds(&best_payload)?;
         let index = load_index(&mut file, &self.uuid, data_key, &best_payload)?;
         let state = state_from_payload(&best_payload, Some(index.entries.clone()))?;
         extract_state(
@@ -388,7 +422,7 @@ impl BlockContainer {
             &self.work_dir,
             &self.uuid,
             data_key,
-            &best_header,
+            &best_payload,
             &index,
         )?;
         let mut guard = self
@@ -402,6 +436,7 @@ impl BlockContainer {
     /// Publish a newly initialized working tree as a fresh container file or
     /// device. This creates the target atomically for regular files.
     pub fn publish_initial(&self, data_key: &[u8; KEY_LEN], repo_id: &str) -> Result<u64> {
+        self.verify_expected_device()?;
         {
             let guard = self
                 .state
@@ -499,6 +534,7 @@ impl BlockContainer {
                     force_rewrite: false,
                 },
             )?;
+            self.verify_expected_device()?;
             write_superblocks_and_clear_journal(&mut file, &self.uuid, data_key, &new_state)?;
             file.sync_all()
                 .context("syncing newly published block container")?;
@@ -546,6 +582,7 @@ impl BlockContainer {
     /// only changed file blocks, a fresh index and a journaled superblock
     /// generation. Returns the new container generation.
     pub fn persist(&self, data_key: &[u8; KEY_LEN], repo_id: &str) -> Result<u64> {
+        self.verify_expected_device()?;
         let current = {
             let guard = self
                 .state
@@ -569,6 +606,13 @@ impl BlockContainer {
                 current.generation
             );
         }
+        if on_disk_payload != payload_from_state(&current) {
+            bail!(
+                "block container {} changed on disk at generation {} (authenticated payload differs from the opened state); reopen it",
+                self.path.display(),
+                current.generation
+            );
+        }
         let new_state = build_and_write_state_in(
             &self.work_dir,
             &mut file,
@@ -585,6 +629,7 @@ impl BlockContainer {
                 force_rewrite: false,
             },
         )?;
+        self.verify_expected_device()?;
         write_superblocks_and_clear_journal(&mut file, &self.uuid, data_key, &new_state)?;
         file.sync_all()
             .context("syncing persisted block container")?;
@@ -607,6 +652,7 @@ impl BlockContainer {
         new_data_key: &[u8; KEY_LEN],
         repo_id: &str,
     ) -> Result<u64> {
+        self.verify_expected_device()?;
         let current = {
             let guard = self
                 .state
@@ -630,6 +676,13 @@ impl BlockContainer {
                 current.generation
             );
         }
+        if on_disk_payload != payload_from_state(&current) {
+            bail!(
+                "block container {} changed on disk at generation {} (authenticated payload differs from the opened state); reopen it",
+                self.path.display(),
+                current.generation
+            );
+        }
         let new_state = build_and_write_state_in(
             &self.work_dir,
             &mut file,
@@ -646,6 +699,7 @@ impl BlockContainer {
                 force_rewrite: true,
             },
         )?;
+        self.verify_expected_device()?;
         write_superblocks_and_clear_journal(&mut file, &self.uuid, new_data_key, &new_state)?;
         file.sync_all().context("syncing rotated block container")?;
         let mut guard = self
@@ -657,6 +711,7 @@ impl BlockContainer {
     }
 
     fn bootstrap_envelopes(&self, header: &SuperblockHeader) -> Result<()> {
+        self.verify_expected_device()?;
         let mut file = open_target(&self.path)?;
         let (env_a, _) = read_envelope_blob(&mut file, header.envelope_blocks[0], KEY_FILE_A)?;
         let (env_b, _) = read_envelope_blob(&mut file, header.envelope_blocks[1], KEY_FILE_B)?;
@@ -1109,6 +1164,13 @@ fn load_best_superblock(
             ));
             continue;
         }
+        if let Err(err) = validate_payload_bounds(&payload) {
+            errors.push(format!(
+                "generation {} payload bounds are invalid: {err:#}",
+                header.generation
+            ));
+            continue;
+        }
         valid.push((header, payload));
     }
     if valid.is_empty() {
@@ -1127,10 +1189,23 @@ fn load_best_superblock(
     Ok(valid.pop().unwrap())
 }
 
-fn state_from_payload(
-    payload: &SuperblockPayload,
-    entries: Option<Vec<ContainerEntry>>,
-) -> Result<ContainerState> {
+/// Validate the structural bounds of an authenticated superblock payload
+/// before any block pointers from it are dereferenced.
+fn validate_payload_bounds(payload: &SuperblockPayload) -> Result<()> {
+    if payload.format != "FRAGEBLK1" || payload.kind != PAYLOAD_KIND {
+        bail!("container superblock payload has an unexpected header");
+    }
+    if payload.generation == 0 {
+        bail!("container superblock generation is zero");
+    }
+    if payload.repo_id.is_empty() {
+        bail!("container superblock repository id is empty");
+    }
+    if let Some(capacity) = payload.capacity_blocks {
+        if capacity <= DATA_START_BLOCK {
+            bail!("container capacity {capacity} is too small");
+        }
+    }
     if payload.high_water < DATA_START_BLOCK {
         bail!("container superblock high-water mark is below the data area");
     }
@@ -1139,14 +1214,67 @@ fn state_from_payload(
             bail!("container superblock high-water mark exceeds capacity");
         }
     }
-    for block in &payload.index_chunks {
-        if *block < DATA_START_BLOCK {
-            bail!("container index pointer {block} is in a reserved area");
+    let check_pointer = |label: &str, block: u64| -> Result<()> {
+        if block < DATA_START_BLOCK {
+            bail!("container {label} pointer {block} is in a reserved area");
         }
-        if *block >= payload.high_water {
-            bail!("container index pointer {block} is outside allocated blocks");
+        if block >= payload.high_water {
+            bail!("container {label} pointer {block} is outside allocated blocks");
+        }
+        if let Some(capacity) = payload.capacity_blocks {
+            if block >= capacity {
+                bail!("container {label} pointer {block} exceeds capacity");
+            }
+        }
+        Ok(())
+    };
+    check_pointer("envelope", payload.envelope_blocks[0])?;
+    check_pointer("envelope", payload.envelope_blocks[1])?;
+    if payload.envelope_blocks[0] == payload.envelope_blocks[1] {
+        bail!("container envelope pointers are not distinct");
+    }
+    if payload.index_chunks.is_empty() {
+        bail!("container superblock has no index chunks");
+    }
+    let mut seen_chunks = BTreeSet::new();
+    for block in &payload.index_chunks {
+        check_pointer("index", *block)?;
+        if payload.envelope_blocks.contains(block) {
+            bail!("container index pointer {block} collides with an envelope pointer");
+        }
+        if !seen_chunks.insert(*block) {
+            bail!("container index pointer {block} is duplicated");
         }
     }
+    if payload.index_len == 0 {
+        bail!("container index length is zero");
+    }
+    let chunks = payload.index_chunks.len() as u64;
+    let min_len = (chunks - 1)
+        .checked_mul(INDEX_CHUNK as u64)
+        .ok_or_else(|| anyhow!("container index length overflow"))?;
+    let max_len = chunks
+        .checked_mul(INDEX_CHUNK as u64)
+        .ok_or_else(|| anyhow!("container index length overflow"))?;
+    if payload.index_len <= min_len || payload.index_len > max_len {
+        bail!(
+            "container index length {} is inconsistent with {} index chunk(s)",
+            payload.index_len,
+            payload.index_chunks.len()
+        );
+    }
+    if payload.index_hash.len() != 64 || !payload.index_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        bail!("container superblock has an invalid index hash");
+    }
+    Ok(())
+}
+
+fn state_from_payload(
+    payload: &SuperblockPayload,
+    entries: Option<Vec<ContainerEntry>>,
+) -> Result<ContainerState> {
+    validate_payload_bounds(payload)?;
     Ok(ContainerState {
         repo_id: payload.repo_id.clone(),
         generation: payload.generation,
@@ -1408,6 +1536,11 @@ fn validate_index(index: &ContainerIndex, payload: &SuperblockPayload) -> Result
         bail!("container index has an unexpected header");
     }
     let mut seen = BTreeSet::new();
+    // Allocate every non-payload block pointer globally so duplicate/shared
+    // references between index chunks, envelope starts and file data blocks
+    // are rejected.
+    let mut used_blocks: BTreeSet<u64> = payload.index_chunks.iter().copied().collect();
+    used_blocks.extend(payload.envelope_blocks);
     for entry in &index.entries {
         validate_entry_path(&entry.path)?;
         if entry.path == KEY_FILE_A || entry.path == KEY_FILE_B {
@@ -1455,11 +1588,13 @@ fn validate_index(index: &ContainerIndex, payload: &SuperblockPayload) -> Result
                         entry.blocks.len()
                     );
                 }
-                let mut local = BTreeSet::new();
                 for id in &entry.blocks {
                     check_block(*id)?;
-                    if !local.insert(*id) {
-                        bail!("file entry '{}' references block {id} twice", entry.path);
+                    if !used_blocks.insert(*id) {
+                        bail!(
+                            "block {id} is referenced more than once (entry '{}')",
+                            entry.path
+                        );
                     }
                 }
             }
@@ -1474,9 +1609,7 @@ fn load_index(
     data_key: &[u8; KEY_LEN],
     payload: &SuperblockPayload,
 ) -> Result<ContainerIndex> {
-    if payload.index_chunks.is_empty() {
-        bail!("container superblock has no index chunks");
-    }
+    validate_payload_bounds(payload)?;
     let key = data_key_for(data_key, INDEX_KEY_CONTEXT);
     let mut plaintext = Vec::new();
     for (chunk_index, block_id) in payload.index_chunks.iter().enumerate() {
@@ -1680,21 +1813,59 @@ fn stream_file_entry(
     Ok(())
 }
 
+/// Validate that every block referenced by the authenticated superblock,
+/// both envelope chains, the index chunks and all file entries is in bounds
+/// and allocated to exactly one owner. This runs before any extraction or
+/// content streaming so malformed pointers cannot overwrite the working tree
+/// or read arbitrary blocks.
+fn validate_block_allocation(
+    file: &mut File,
+    payload: &SuperblockPayload,
+    index: &ContainerIndex,
+) -> Result<()> {
+    validate_payload_bounds(payload)?;
+    validate_index(index, payload)?;
+    let mut used: BTreeSet<u64> = payload.index_chunks.iter().copied().collect();
+    let (_, a_ids) = read_envelope_blob(file, payload.envelope_blocks[0], KEY_FILE_A)?;
+    let (_, b_ids) = read_envelope_blob(file, payload.envelope_blocks[1], KEY_FILE_B)?;
+    for id in a_ids.iter().chain(b_ids.iter()) {
+        if *id < DATA_START_BLOCK {
+            bail!("envelope block {id} is in a reserved area");
+        }
+        if *id >= payload.high_water {
+            bail!("envelope block {id} is outside allocated blocks");
+        }
+        if let Some(capacity) = payload.capacity_blocks {
+            if *id >= capacity {
+                bail!("envelope block {id} exceeds container capacity");
+            }
+        }
+        if !used.insert(*id) {
+            bail!("block {id} is referenced more than once across container allocations");
+        }
+    }
+    for entry in &index.entries {
+        for id in &entry.blocks {
+            if !used.insert(*id) {
+                bail!(
+                    "block {id} is referenced more than once across container allocations (entry '{}')",
+                    entry.path
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_state_contents(
     file: &mut File,
     uuid: &[u8; 16],
     data_key: &[u8; KEY_LEN],
     payload: &SuperblockPayload,
 ) -> Result<()> {
-    state_from_payload(payload, None)?;
-    let (_, a_ids) = read_envelope_blob(file, payload.envelope_blocks[0], KEY_FILE_A)?;
-    let (_, b_ids) = read_envelope_blob(file, payload.envelope_blocks[1], KEY_FILE_B)?;
-    for id in a_ids.iter().chain(b_ids.iter()) {
-        if *id >= payload.high_water {
-            bail!("envelope block {id} is outside allocated blocks");
-        }
-    }
+    validate_payload_bounds(payload)?;
     let index = load_index(file, uuid, data_key, payload)?;
+    validate_block_allocation(file, payload, &index)?;
     for entry in &index.entries {
         if entry.kind == EntryKind::File {
             stream_file_entry(file, uuid, data_key, entry, None)?;
@@ -1708,11 +1879,12 @@ fn extract_state(
     work_dir: &Path,
     uuid: &[u8; 16],
     data_key: &[u8; KEY_LEN],
-    header: &SuperblockHeader,
+    payload: &SuperblockPayload,
     index: &ContainerIndex,
 ) -> Result<()> {
-    let (env_a, _) = read_envelope_blob(file, header.envelope_blocks[0], KEY_FILE_A)?;
-    let (env_b, _) = read_envelope_blob(file, header.envelope_blocks[1], KEY_FILE_B)?;
+    validate_block_allocation(file, payload, index)?;
+    let (env_a, _) = read_envelope_blob(file, payload.envelope_blocks[0], KEY_FILE_A)?;
+    let (env_b, _) = read_envelope_blob(file, payload.envelope_blocks[1], KEY_FILE_B)?;
     clear_work_dir(work_dir)?;
     write_file_durable(&work_dir.join(KEY_FILE_A), &env_a)?;
     write_file_durable(&work_dir.join(KEY_FILE_B), &env_b)?;
@@ -2261,6 +2433,215 @@ mod tests {
         assert_eq!(
             fs::read(reopened.work_dir().join("file.txt")).unwrap(),
             b"new state"
+        );
+    }
+
+    #[test]
+    fn block_container_refuses_same_generation_payload_drift() {
+        let dir = TestDir::new("drift");
+        let path = dir.path.join("card.FRAGE.blk");
+        let container = BlockContainer::create_staging(&path, None).unwrap();
+        fs::write(container.work_dir().join(KEY_FILE_A), b"env-a").unwrap();
+        fs::write(container.work_dir().join(KEY_FILE_B), b"env-b").unwrap();
+        fs::write(container.work_dir().join("file.txt"), b"old").unwrap();
+        container.publish_initial(&test_key(), "repo-1").unwrap();
+        let current = container.state.lock().unwrap().clone().unwrap();
+        let uuid = container.uuid;
+
+        // Simulate another writer publishing a different authenticated payload
+        // at the same generation (e.g. an out-of-band replacement or a
+        // divergent same-generation image).
+        fs::write(container.work_dir().join("file.txt"), b"drifted").unwrap();
+        let mut file = open_target(&path).unwrap();
+        let drifted = build_and_write_state_in(
+            container.work_dir(),
+            &mut file,
+            &StateBuild {
+                baseline: Some(&current),
+                uuid: &uuid,
+                data_key: &test_key(),
+                repo_id: "repo-1",
+                new_generation: current.generation,
+                capacity_blocks: current.capacity_blocks,
+                force_rewrite: true,
+            },
+        )
+        .unwrap();
+        assert_ne!(payload_from_state(&drifted), payload_from_state(&current));
+        write_superblocks_and_clear_journal(&mut file, &uuid, &test_key(), &drifted).unwrap();
+        drop(file);
+
+        let err = container.persist(&test_key(), "repo-1").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("authenticated payload differs"),
+            "unexpected persist error: {err:#}"
+        );
+        let err = container
+            .persist_rotated(&test_key(), &test_key(), "repo-1")
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("authenticated payload differs"),
+            "unexpected rotate error: {err:#}"
+        );
+        assert_eq!(container.info().unwrap().generation, current.generation);
+    }
+
+    #[test]
+    fn block_container_payload_and_index_bounds_are_validated() {
+        let dir = TestDir::new("bounds");
+        let path = dir.path.join("card.FRAGE.blk");
+        let container = BlockContainer::create_staging(&path, None).unwrap();
+        fs::write(container.work_dir().join(KEY_FILE_A), b"env-a").unwrap();
+        fs::write(container.work_dir().join(KEY_FILE_B), b"env-b").unwrap();
+        fs::write(container.work_dir().join("a.txt"), b"aaa").unwrap();
+        fs::write(container.work_dir().join("b.txt"), b"bbb").unwrap();
+        container.publish_initial(&test_key(), "repo-1").unwrap();
+        let state = container.state.lock().unwrap().clone().unwrap();
+        let payload = payload_from_state(&state);
+        validate_payload_bounds(&payload).unwrap();
+        let index = ContainerIndex {
+            format: "FRAGEBLK1".to_string(),
+            kind: INDEX_KIND.to_string(),
+            entries: state.entries.clone(),
+        };
+        validate_index(&index, &payload).unwrap();
+        assert_eq!(payload.index_chunks.len(), 1);
+
+        // Malformed payload bounds.
+        let mut bad = payload.clone();
+        bad.envelope_blocks[0] = 2;
+        assert!(validate_payload_bounds(&bad).is_err());
+        let mut bad = payload.clone();
+        bad.index_chunks.clear();
+        assert!(validate_payload_bounds(&bad).is_err());
+        let mut bad = payload.clone();
+        let dup_chunk = bad.index_chunks[0];
+        bad.index_chunks.push(dup_chunk);
+        assert!(validate_payload_bounds(&bad).is_err());
+        let mut bad = payload.clone();
+        bad.index_chunks[0] = bad.high_water;
+        assert!(validate_payload_bounds(&bad).is_err());
+        let mut bad = payload.clone();
+        bad.index_len = 0;
+        assert!(validate_payload_bounds(&bad).is_err());
+        let mut bad = payload.clone();
+        bad.index_hash = "not-a-hash".to_string();
+        assert!(validate_payload_bounds(&bad).is_err());
+        let mut bad = payload.clone();
+        bad.generation = 0;
+        assert!(validate_payload_bounds(&bad).is_err());
+
+        let file_indices: Vec<usize> = index
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.kind == EntryKind::File)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(file_indices.len(), 2);
+        let first_block = index.entries[file_indices[0]].blocks[0];
+
+        // Duplicate/shared block references and out-of-bounds file blocks.
+        for bad_block in [
+            first_block,
+            payload.index_chunks[0],
+            payload.envelope_blocks[0],
+            payload.high_water,
+            2,
+        ] {
+            let mut bad_index = index.clone();
+            bad_index.entries[file_indices[1]].blocks[0] = bad_block;
+            assert!(
+                validate_index(&bad_index, &payload).is_err(),
+                "block reference {bad_block} should have been rejected"
+            );
+        }
+        let mut bad_index = index.clone();
+        bad_index.entries[file_indices[0]].blocks.push(first_block);
+        assert!(validate_index(&bad_index, &payload).is_err());
+        let mut bad_index = index.clone();
+        bad_index.entries[file_indices[1]].blocks.clear();
+        assert!(validate_index(&bad_index, &payload).is_err());
+    }
+
+    #[test]
+    fn block_container_rejects_authenticated_malformed_payload_and_index() {
+        let dir = TestDir::new("malformed-auth");
+        let path = dir.path.join("card.FRAGE.blk");
+        let container = BlockContainer::create_staging(&path, None).unwrap();
+        fs::write(container.work_dir().join(KEY_FILE_A), b"env-a").unwrap();
+        fs::write(container.work_dir().join(KEY_FILE_B), b"env-b").unwrap();
+        fs::write(container.work_dir().join("a.txt"), b"aaa").unwrap();
+        fs::write(container.work_dir().join("b.txt"), b"bbb").unwrap();
+        container.publish_initial(&test_key(), "repo-1").unwrap();
+        let state = container.state.lock().unwrap().clone().unwrap();
+        let uuid = container.uuid;
+        drop(container);
+
+        // Authenticated superblock payload with empty index chunks must be
+        // rejected by bounds validation before any index block reads happen.
+        let mut bad_payload = payload_from_state(&state);
+        bad_payload.index_chunks.clear();
+        let block = encode_superblock(&uuid, &bad_payload, &test_key()).unwrap();
+        let mut file = open_target(&path).unwrap();
+        write_block_at(&mut file, SUPERBLOCK_A_BLOCK, &block, true).unwrap();
+        write_block_at(&mut file, SUPERBLOCK_B_BLOCK, &block, true).unwrap();
+        clear_journal(&mut file).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let reopened = BlockContainer::open_existing(&path).unwrap();
+        let err = reopened.unpack_with_key(&test_key(), "repo-1").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("payload bounds are invalid"),
+            "unexpected error: {err:#}"
+        );
+        drop(reopened);
+
+        // Authenticated, correctly hashed index with a duplicate block
+        // reference must be rejected before files are streamed.
+        let mut bad_index = ContainerIndex {
+            format: "FRAGEBLK1".to_string(),
+            kind: INDEX_KIND.to_string(),
+            entries: state.entries.clone(),
+        };
+        let file_indices: Vec<usize> = bad_index
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.kind == EntryKind::File)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(file_indices.len(), 2);
+        let first_block = bad_index.entries[file_indices[0]].blocks[0];
+        bad_index.entries[file_indices[1]].blocks[0] = first_block;
+        let plaintext = serde_json::to_vec(&bad_index).unwrap();
+        assert!(plaintext.len() <= INDEX_CHUNK);
+        let index_key = data_key_for(&test_key(), INDEX_KEY_CONTEXT);
+        let new_block_id = state.high_water;
+        let aad = index_aad(&uuid, state.generation, 0, new_block_id);
+        let sealed = seal_block(&index_key, &plaintext, &aad).unwrap();
+        let mut file = open_target(&path).unwrap();
+        write_block_at(&mut file, new_block_id, &sealed, true).unwrap();
+        let mut payload = payload_from_state(&state);
+        payload.index_chunks = vec![new_block_id];
+        payload.index_len = plaintext.len() as u64;
+        payload.index_hash = blake3::hash(&plaintext).to_hex().to_string();
+        payload.high_water = new_block_id + 1;
+        validate_payload_bounds(&payload).unwrap();
+        let block = encode_superblock(&uuid, &payload, &test_key()).unwrap();
+        write_block_at(&mut file, SUPERBLOCK_A_BLOCK, &block, true).unwrap();
+        write_block_at(&mut file, SUPERBLOCK_B_BLOCK, &block, true).unwrap();
+        clear_journal(&mut file).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let reopened = BlockContainer::open_existing(&path).unwrap();
+        let err = reopened.unpack_with_key(&test_key(), "repo-1").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("referenced more than once") || message.contains("twice"),
+            "unexpected error: {message}"
         );
     }
 }

@@ -8,6 +8,7 @@ use crate::block::{BlockContainer, BlockContainerInfo};
 use crate::crypto::{KdfConfig, KEY_LEN};
 use crate::device;
 use crate::envelope::KeyEnvelope;
+use crate::lock::{self, LockFile};
 use crate::raw::RawImage;
 use crate::superblock::{self, Slot, SuperblockPayload};
 use crate::util::{ensure_repo_dir, now_unix, random_hex, resolve_repo_dir, write_file_durable};
@@ -34,6 +35,9 @@ pub struct CardStore {
     pub envelope: KeyEnvelope,
     pub(crate) raw: Option<Arc<RawImage>>,
     pub(crate) block: Option<Arc<BlockContainer>>,
+    /// File-mode storage lock. Raw and block backends keep their own lock
+    /// inside their handle instead.
+    pub(crate) lock: Option<Arc<LockFile>>,
 }
 
 /// A card store plus the decrypted in-memory data key and current superblock.
@@ -45,18 +49,30 @@ pub struct UnlockedCard {
 }
 
 impl CardStore {
-    /// Initialize a new file-mode card repository at `<card_path>/FRAGE`.
-    ///
-    /// `card_path` may also be the repository directory itself, provided it
-    /// does not already contain a repository.
-    pub fn initialize(
-        card_path: &Path,
-        passphrase: &str,
-        totp_secret: &[u8],
-        kdf: KdfConfig,
-    ) -> Result<Self> {
+    /// Validate a file-mode initialization target without creating the
+    /// repository or prompting for credentials. Returns the repository
+    /// directory that would be created.
+    pub fn preflight_initialize_file(card_path: &Path) -> Result<PathBuf> {
         let repo_dir = ensure_repo_dir(card_path);
+        if card_path != repo_dir && card_path.exists() {
+            let meta = std::fs::metadata(card_path)
+                .with_context(|| format!("stat {}", card_path.display()))?;
+            if !meta.is_dir() {
+                bail!(
+                    "{} exists and is not a directory; refusing to initialize over it",
+                    card_path.display()
+                );
+            }
+        }
         if repo_dir.exists() {
+            let meta = std::fs::metadata(&repo_dir)
+                .with_context(|| format!("stat {}", repo_dir.display()))?;
+            if !meta.is_dir() {
+                bail!(
+                    "{} exists and is not a directory; refusing to initialize over it",
+                    repo_dir.display()
+                );
+            }
             let is_empty = std::fs::read_dir(&repo_dir)
                 .with_context(|| format!("reading {}", repo_dir.display()))?
                 .next()
@@ -68,12 +84,38 @@ impl CardStore {
                 );
             }
         }
+        Ok(repo_dir)
+    }
+
+    /// Initialize a new file-mode card repository at `<card_path>/FRAGE`.
+    ///
+    /// `card_path` may also be the repository directory itself, provided it
+    /// does not already contain a repository.
+    pub fn initialize(
+        card_path: &Path,
+        passphrase: &str,
+        totp_secret: &[u8],
+        kdf: KdfConfig,
+    ) -> Result<Self> {
+        let repo_dir = Self::preflight_initialize_file(card_path)?;
+        if let Some(parent) = repo_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        // Acquire the file-mode lock before writing anything. Re-check the
+        // target under the lock to avoid races with another initializer.
+        let lock = Arc::new(LockFile::acquire(&lock::file_lock_path(&repo_dir))?);
+        let repo_dir = Self::preflight_initialize_file(card_path)?;
         let (envelope, _dek) = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
         Ok(Self {
             repo_dir,
             envelope,
             raw: None,
             block: None,
+            lock: Some(lock),
         })
     }
 
@@ -95,6 +137,7 @@ impl CardStore {
             envelope,
             raw: Some(raw),
             block: None,
+            lock: None,
         })
     }
 
@@ -117,6 +160,7 @@ impl CardStore {
             envelope,
             raw: None,
             block: Some(block),
+            lock: None,
         })
     }
 
@@ -139,7 +183,7 @@ impl CardStore {
         let token = confirm_token(&info)?;
         let info =
             device::authorize_new_container(device_path, capacity_mib, Some(&token), force_claim)?;
-        let block = BlockContainer::create_staging_device(&info.path, capacity_mib, force_claim)?;
+        let block = BlockContainer::create_staging_device(&info, capacity_mib, force_claim)?;
         let repo_dir = block.work_dir().to_path_buf();
         let (envelope, dek) = Self::initialize_files(&repo_dir, passphrase, totp_secret, kdf)?;
         block.publish_initial(&dek, &envelope.repo_id)?;
@@ -148,6 +192,7 @@ impl CardStore {
             envelope,
             raw: None,
             block: Some(block),
+            lock: None,
         })
     }
 
@@ -191,7 +236,7 @@ impl CardStore {
     pub fn open(card_path: &Path) -> Result<Self> {
         if device::is_device_path(card_path) {
             let info = device::authorize_device(card_path, None)?;
-            let block = BlockContainer::open_existing_device(&info.path)?;
+            let block = BlockContainer::open_existing_device(&info)?;
             let repo_dir = block.work_dir().to_path_buf();
             let envelope = KeyEnvelope::load(&repo_dir)?;
             return Ok(Self {
@@ -199,6 +244,7 @@ impl CardStore {
                 envelope,
                 raw: None,
                 block: Some(block),
+                lock: None,
             });
         }
         if card_path.is_file() {
@@ -211,6 +257,7 @@ impl CardStore {
                     envelope,
                     raw: None,
                     block: Some(block),
+                    lock: None,
                 });
             }
             let raw = RawImage::open_existing(card_path)?;
@@ -221,15 +268,18 @@ impl CardStore {
                 envelope,
                 raw: Some(raw),
                 block: None,
+                lock: None,
             });
         }
         let repo_dir = resolve_repo_dir(card_path)?;
+        let lock = Arc::new(LockFile::acquire(&lock::file_lock_path(&repo_dir))?);
         let envelope = KeyEnvelope::load(&repo_dir)?;
         Ok(Self {
             repo_dir,
             envelope,
             raw: None,
             block: None,
+            lock: Some(lock),
         })
     }
 

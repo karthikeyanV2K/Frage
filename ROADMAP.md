@@ -2,7 +2,7 @@
 
 Status: living planning document after v0.1 (`acc7994`), updated after the storage-mode A–E and locking/journal hardening work. This captures known gaps/limitations from `SECURITY.md`, `README.md`, `CHECKLIST.md`, plus additional engineering gaps identified while reviewing the codebase. Items marked implemented below are baseline implementations with automated tests; the rest remain plans and are not claims that they exist yet.
 
-Current status baseline: 92 tests passing, non-independent self-audit only, file/raw-image/seekable block-container modes implemented, explicit physical device mode implemented behind confirmation/safety gates with image-backed/refusal tests only (no destructive hardware validation), cooperative sidecar locks and raw/block journals/backups implemented, automatic salvage/migration/performance work and the Git-like `frage shell` still planned.
+Current status baseline: 105 tests passing, non-independent self-audit only, file/raw-image/seekable block-container modes implemented, explicit physical device mode implemented behind confirmation/safety gates with image-backed/refusal tests only (no destructive hardware validation), cooperative sidecar locks (file-mode handles retain their lock across the store/remote lifecycle; Windows case-insensitive vs Unix case-sensitive device lock paths) and raw/block journals/backups implemented, plus post-implementation hardening (format target/device preflight before credential enrollment output, raw first-publication recovery refusal, block payload/index bounds, unique-reference/disjoint-allocation validation, same-generation drift refusal, re-probed device identity with fail-closed OS probes). Automatic salvage/migration/performance work and the Git-like `frage shell` still planned.
 
 ---
 
@@ -65,11 +65,11 @@ Priority scale: **P0** = must fix before calling hardened; **P1** = high value /
 | STO-01 | Raw mode is whole-image temp extraction + rewrite | Needs ~2x free space, slow on large cards, no in-place updates | **Baseline implemented:** seekable `FRAGEBLK1` container v2 with fixed header/dual superblocks + encrypted fixed-size blocks/index + journal; raw mode retained with locks/journal/backup | Remaining: large-image performance tests, dedicated salvage/space-reclamation pass, migration via STO-06 | P1 |
 | STO-02 | Physical raw block-device access | Cannot target unformatted/raw SD sectors directly | **Baseline implemented:** explicit `--mode device` on whole-disc paths with mounted/OS/unknown-device refusals, blank/force-claim check, typed token and image-backed tests | Remaining: manual hardware validation plan, partition tracking/dismount/exclusive lock improvements; no destructive automated device tests | P2 |
 | STO-03 | No secure erase / flash remanence handling | Deleted/rotated data may remain in flash/backups | Document clearly; add `frage sanitize` best-effort overwrite path for file/container images only; never claim physical flash erase; recommend full-card overwrite/encryption key rotation | Docs and honest warnings; tests on regular image files only | P2 |
-| STO-04 | No raw-mode recovery from damaged container framing | One corrupted header/path can block all extraction | **Partially implemented:** block-container v2 dual superblocks/checksummed index/journal and raw export journal/backup recover interrupted publication | Remaining: automatic salvage scan over corrupted headers/index blocks and tests for independently corrupted block containers | P1 |
+| STO-04 | No raw-mode recovery from damaged container framing | One corrupted header/path can block all extraction | **Partially implemented:** block-container v2 dual superblocks/checksummed index/journal and raw export journal/backup with first-publication refusal recover interrupted publication; block payload/index bounds, unique-reference/disjoint-allocation and same-generation drift validation reject malformed authenticated state before extraction/persistence | Remaining: automatic salvage scan over corrupted headers/index blocks and tests for independently corrupted block containers | P1 |
 | STO-05 | Container framing/path metadata not authenticated internally | Leakage/tamper of path/size framing | **Implemented for block-container index/data blocks** (authenticated/encrypted entries with UUID/block AAD); raw-image framing still plaintext | Tamper tests pass for block mode; review raw framing residual and document limits | P1 |
 | STO-06 | No migration / format versioning tool | Existing cards cannot adopt chunking/v2 easily | Add explicit format/version field, `frage migrate` preflight, staged rewrite with old-generation retention and rollback; support `--check-only`, `--keep-backup`, `--to <mode/version>` | Migration tests for file and raw-image cards; interrupted migration recovers; old cards still readable or clear upgrade error | P1 |
 | STO-07 | Fixed-size chunking only | Edits shift boundaries and reduce dedup | Add content-defined chunking (e.g., Buzhash/Rabin/GEAR) behind versioned chunking format; keep manifest compatibility/versioning | Re-chunk tests show reuse after insert/delete; migration path via STO-06 | P2 |
-| STO-08 | Raw mode had no inter-process lock | Concurrent raw image mutations race | **Implemented baseline:** cooperative sidecar lock files for file/raw/block/device targets with reentrancy/conflict/stale-reclaim tests | Remaining: mandatory OS locking where available; document cooperative-only limitation | P1 |
+| STO-08 | Raw mode had no inter-process lock | Concurrent raw image mutations race | **Implemented baseline:** cooperative sidecar lock files for file/raw/block/device targets with reentrancy/conflict/stale-reclaim tests; file-mode handles retain `<FRAGE>/.FRAGE.lock` across the `CardStore`/`CardRemote` lifecycle and remote check/compact/rotate reuse the open store's lock; device lock paths are case-insensitive on Windows and case-sensitive on Unix | Remaining: mandatory OS locking where available; document cooperative-only limitation | P1 |
 | STO-09 | Physical SD/USB performance/long-run behavior unknown | Wear, fsync semantics, removals | Add soak/fault-injection suite with removable media; measure fsync/rename behavior; document card quality requirements | Soak test report; no data loss in simulated power-loss tests | P2 |
 
 ### 2.5 Repository/workflow fixes
@@ -114,7 +114,7 @@ The user understands physical device limitations; the following options are orde
 
 ### Option B — **Single container image on mounted card (today's raw mode, improved)**
 - One `*.FRAGE.img` file on card; card filesystem sees one file.
-- Work landed: sidecar lock (`*.FRAGE.lock`), durable export journal (`.journal`), previous-image backup (`*.bak`) until read-back-verified promotion, deterministic interrupted-export rollback/completion on open, stale temporary cleanup, read-back archive verification.
+- Work landed: sidecar lock (`*.FRAGE.lock`), durable export journal (`.journal`), previous-image backup (`*.bak`) until read-back-verified promotion, deterministic interrupted-export rollback/completion on open, stale temporary cleanup, read-back archive verification, atomic first-publication handling that refuses a target/backup appearing after staging and recovery that promotes a verified temp only when the target is absent.
 - Remaining: still whole-image rewrite and free-space requirement; no framing salvage beyond journal/backup recovery.
 - Status: **hardened baseline implemented and tested**.
 
@@ -128,7 +128,8 @@ Goal: overcome the main raw-image limitations without touching physical devices.
   - Plaintext header: magic `FRAGEBLK1`, version, block size, UUID, header checksum; dual superblocks A/B at blocks 0/1 carrying authenticated/encrypted metadata payload (pointer, generation, capacity, envelope pointers, index pointers/hash).
   - Encrypted/authenticated index/block map under data-key-derived subkey with AAD bound to UUID/generation/block number; index stores encrypted path/kind/size/hash/block lists.
   - Encrypted data blocks with per-block nonces and AAD binding UUID/block ID; key-envelope bootstrap blocks are plaintext checksummed per envelope format.
-  - Write-ahead journal area (blocks 2..9) with authenticated commit record and read-back superblock verification; replay/rollback on open.
+  - Write-ahead journal area (blocks 2..9) with authenticated commit record and read-back superblock verification; replay/rollback on open; corrupt authoritative index/data fails closed rather than silently rolling back.
+  - Validation before reads/extraction/publication: payload/index bounds, unique block references including envelope chains, disjoint index/data allocation, and same-generation authenticated payload drift refusal; file-mode/raw/block/device locks wired through store/remote handles.
   - Remaining: dedicated salvage scan for independently corrupted superblocks/index beyond best-superblock/journal replay, explicit space-reclamation/compaction pass beyond freed-block reuse, large-image performance tests, migration from file/raw via STO-06.
 - Benefits: O(changed data) writes, lower temp space, recoverable header/index corruption via dual copies/journal, same backend contract targets physical devices.
 - Status: **baseline implemented and tested (image-backed); salvage/migration/performance remain**.
@@ -138,9 +139,9 @@ Goal: overcome the main raw-image limitations without touching physical devices.
 - Target only a container owned by Frage on the device (whole device with `FRAGEBLK1` magic), never an OS disk or arbitrary mounted filesystem.
 - Safety gates implemented:
   1. Explicit `--mode device` target path (`frage format \\.\PhysicalDriveN --mode device --preallocate-mib N` on Windows; `/dev/...` block device on Unix) and typed confirmation including path/size/model/serial/size fingerprint via prompt, `--confirm-device` or `FRAGE_DEVICE_CONFIRM`.
-  2. Refuse `PhysicalDrive0`, mounted filesystems/volumes, unknown geometry, existing `FRAGEBLK1` container, and non-blank devices unless `--force-claim` is passed with clear warning; refuse capacity exceeding probed device size.
-  3. OS-specific probing (Windows volume extents + disk length + storage descriptor; Unix block-device check + size + `/proc/mounts`).
-  4. Sidecar lock in per-user temp directory keyed by normalized device path; flush/sync via same block journal. Exclusive OS device lock/dismount and write-protection checks remain future/OS-specific gaps.
+  2. Refuse `PhysicalDrive0`, mounted filesystems/volumes, unknown geometry, existing `FRAGEBLK1` container, and non-blank devices unless `--force-claim` is passed with clear warning; refuse capacity exceeding probed device size; authorize the device before passphrase/TOTP enrollment output.
+  3. OS-specific probing (Windows volume extents + disk length + storage descriptor; Unix block-device check + size + `/proc/mounts` plain-digit/`p`-suffix partition matching); Windows volume-enumeration/extent-open errors and unreadable `/proc/mounts` fail closed; identity is re-probed and matched before reads/writes/publication (model/serial remain best-effort `unknown` where unavailable).
+  4. Sidecar lock in per-user temp directory keyed by normalized device path (Windows case-insensitive, Unix case-sensitive); flush/sync via same block journal. Exclusive OS device lock/dismount and write-protection checks remain future/OS-specific gaps.
   5. Image-backed block-container tests in normal suite; refusal/validation/confirmation tests only for device paths; no destructive physical test in automated tests.
   6. Recovery/factory-reset instructions and explicit limitation docs: OS probing is best-effort, no partition management, no secure erase.
 - Remaining: real-hardware validation plan, partition/volume selection helpers, exclusive device locking/dismount where possible, write-protect detection.
@@ -210,7 +211,7 @@ Requirement: `frage shell` should feel like a Git-style interactive terminal and
 - Prompt shows repo path/branch/card context and updates immediately after branch/switch/commit/merge/rebase/check/rotate.
 - Piped non-interactive scripts work and return correct exit status.
 - No secret is echoed, written to history/log files, or left in process args.
-- Existing 92 tests still pass; new shell tests added.
+- Existing 105 tests still pass; new shell tests added.
 
 ---
 
