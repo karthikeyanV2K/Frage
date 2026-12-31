@@ -584,17 +584,23 @@ struct ShellRuntime {
     branch: Option<String>,
     pending: Option<String>,
     assume_yes: bool,
+    interactive: bool,
+    json: bool,
+    unlock_attempted: bool,
     completion: Arc<Mutex<CompletionState>>,
 }
 
 impl ShellRuntime {
-    fn new(context: Option<ShellContext>, assume_yes: bool) -> Self {
+    fn new(context: Option<ShellContext>, assume_yes: bool, interactive: bool, json: bool) -> Self {
         let completion = Arc::new(Mutex::new(CompletionState::default()));
         let mut runtime = Self {
             context: None,
             branch: None,
             pending: None,
             assume_yes,
+            interactive,
+            json,
+            unlock_attempted: false,
             completion,
         };
         runtime.set_context(context);
@@ -606,21 +612,42 @@ impl ShellRuntime {
         self.context = context;
         self.branch = None;
         self.pending = None;
+        self.unlock_attempted = false;
         if let Ok(mut state) = self.completion.lock() {
             state.branches.clear();
             state.tags.clear();
         }
+        if self.interactive {
+            if let Some(context) = self.context.as_ref() {
+                if context.kind == ContextKind::Local {
+                    if let Ok(mut cache) = credential_cache().lock() {
+                        cache.set_scope(&context.cache_scope());
+                    }
+                }
+            }
+        }
         self.refresh_prompt_state();
     }
 
-    fn refresh_prompt_state(&mut self) {
+    fn apply_prompt_repo(&mut self, repo: Repository) {
+        self.branch = Some(repo.state.head.clone());
+        self.pending = repo
+            .pending_operation()
+            .map(|pending| pending.kind().to_string());
+        if let Ok(mut state) = self.completion.lock() {
+            state.branches = repo.state.branches.keys().cloned().collect();
+            state.tags = repo.state.tags.keys().cloned().collect();
+        }
+    }
+
+    fn try_refresh_prompt_state(&mut self) -> bool {
         let Some(context) = self.context.as_ref() else {
             self.branch = None;
             self.pending = None;
-            return;
+            return true;
         };
         if context.kind != ContextKind::Local {
-            return;
+            return true;
         }
         let path = context.path.clone();
         let scope = context.cache_scope();
@@ -636,18 +663,56 @@ impl ShellRuntime {
             .ok()
             .or_else(|| cached_totp.map(|value| value.to_string()));
         let (Some(passphrase), Some(totp)) = (passphrase, totp) else {
-            return;
+            return false;
         };
         let Ok(repo) = Repository::open(&path, &passphrase, &totp, now_unix()) else {
+            return false;
+        };
+        self.apply_prompt_repo(repo);
+        true
+    }
+
+    fn refresh_prompt_state(&mut self) {
+        if self.try_refresh_prompt_state() {
+            return;
+        }
+        let Some(context) = self.context.clone() else {
             return;
         };
-        self.branch = Some(repo.state.head.clone());
-        self.pending = repo
-            .pending_operation()
-            .map(|pending| pending.kind().to_string());
-        if let Ok(mut state) = self.completion.lock() {
-            state.branches = repo.state.branches.keys().cloned().collect();
-            state.tags = repo.state.tags.keys().cloned().collect();
+        if self.branch.is_some() || !self.interactive || self.unlock_attempted {
+            return;
+        }
+        self.unlock_attempted = true;
+        if let Ok(mut cache) = credential_cache().lock() {
+            cache.set_scope(&context.cache_scope());
+        }
+        let passphrase = match super::read_passphrase("Repository passphrase: ") {
+            Ok(value) => value,
+            Err(err) => {
+                clear_credential_cache();
+                eprintln!("warning: could not read passphrase for prompt context: {err:#}");
+                return;
+            }
+        };
+        let totp = match super::read_totp_code("Current 6-digit TOTP code: ") {
+            Ok(value) => value,
+            Err(err) => {
+                clear_credential_cache();
+                eprintln!("warning: could not read TOTP for prompt context: {err:#}");
+                return;
+            }
+        };
+        let Ok(repo) = Repository::open(&context.path, &passphrase, &totp, now_unix()) else {
+            clear_credential_cache();
+            eprintln!(
+                "warning: could not unlock {} for prompt branch state",
+                context.path.display()
+            );
+            return;
+        };
+        self.apply_prompt_repo(repo);
+        if let Ok(mut cache) = credential_cache().lock() {
+            cache.set_scope(&context.cache_scope());
         }
     }
 
@@ -769,6 +834,68 @@ impl ShellRuntime {
     }
 
     fn execute_line(&mut self, line: &str) -> Result<LineAction> {
+        let segments = match shell::split_command_line(line) {
+            Ok(segments) => segments,
+            Err(err) => {
+                self.refresh_prompt_state();
+                if self.json {
+                    emit_json_record(line, false, "", "", Some(&format!("{err:#}")))?;
+                }
+                return Err(err);
+            }
+        };
+        if segments.is_empty() {
+            return Ok(LineAction::Continue);
+        }
+        let mut last_success = true;
+        let mut last_error: Option<anyhow::Error> = None;
+        let mut executed_any = false;
+        for (op, segment) in segments {
+            let should_run = match op {
+                shell::ChainOp::Always => true,
+                shell::ChainOp::And => last_success,
+                shell::ChainOp::Or => !last_success,
+            };
+            if !should_run {
+                continue;
+            }
+            if executed_any && !last_success && !self.json {
+                if let Some(err) = last_error.take() {
+                    eprintln!("error: {err:#}");
+                }
+            }
+            executed_any = true;
+            let (result, captured) = if self.json {
+                let (result, stdout, stderr) =
+                    capture_command_output(|| self.execute_single_line(&segment))?;
+                (result, Some((stdout, stderr)))
+            } else {
+                (self.execute_single_line(&segment), None)
+            };
+            if let Some((stdout, stderr)) = captured {
+                let error = result.as_ref().err().map(|err| format!("{err:#}"));
+                emit_json_record(&segment, result.is_ok(), &stdout, &stderr, error.as_deref())?;
+            }
+            match result {
+                Ok(LineAction::Exit) => return Ok(LineAction::Exit),
+                Ok(LineAction::Continue) => {
+                    last_success = true;
+                    last_error = None;
+                }
+                Err(err) => {
+                    last_success = false;
+                    last_error = Some(err);
+                }
+            }
+        }
+        if last_success {
+            Ok(LineAction::Continue)
+        } else {
+            Err(last_error.unwrap_or_else(|| anyhow!("command failed")))
+        }
+    }
+
+    fn execute_single_line(&mut self, line: &str) -> Result<LineAction> {
         let tokens = match shell::tokenize(line) {
             Ok(tokens) => tokens,
             Err(err) => {
@@ -853,9 +980,14 @@ impl ShellRuntime {
         };
         frage::device::set_process_confirmation(cli.confirm_device.as_deref());
         match &cli.command {
-            Command::Serve { .. } => bail!(
-                "`serve` runs a blocking foreground web server; exit the shell and run `frage serve` in a separate terminal"
+            Command::Serve {
+                foreground: false, ..
+            } => bail!(
+                "`serve` blocks the shell; exit and run `frage serve` in a separate terminal, or use `serve --foreground` to block this shell intentionally"
             ),
+            Command::Serve {
+                foreground: true, ..
+            } => {}
             Command::Shell { .. } => bail!("`shell` cannot be nested inside an existing shell"),
             _ => {}
         }
@@ -968,6 +1100,7 @@ pub fn run_shell(
     continue_on_error: bool,
     no_history: bool,
     yes: bool,
+    json: bool,
 ) -> Result<()> {
     if path.is_some() && repository.is_some() {
         bail!(
@@ -994,15 +1127,236 @@ pub fn run_shell(
             None
         }
     };
-    let mut runtime = ShellRuntime::new(initial_context, yes);
+    let interactive = commands.is_empty() && io::stdin().is_terminal();
+    if json && interactive {
+        bail!("`shell --json` requires `--command` or piped standard input");
+    }
+    let mut runtime = ShellRuntime::new(initial_context, yes, interactive, json);
     if !commands.is_empty() {
         return run_script_commands(&mut runtime, &commands, continue_on_error);
     }
-    if !io::stdin().is_terminal() {
+    if !interactive {
         return run_piped_script(&mut runtime, continue_on_error);
     }
     let history_path = shell_history_path(no_history);
     run_interactive(&mut runtime, history_path)
+}
+
+fn emit_json_record(
+    command: &str,
+    ok: bool,
+    stdout: &str,
+    stderr: &str,
+    error: Option<&str>,
+) -> Result<()> {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "command".to_string(),
+        serde_json::Value::String(command.to_string()),
+    );
+    object.insert("ok".to_string(), serde_json::Value::Bool(ok));
+    object.insert(
+        "stdout".to_string(),
+        serde_json::Value::String(stdout.to_string()),
+    );
+    object.insert(
+        "stderr".to_string(),
+        serde_json::Value::String(stderr.to_string()),
+    );
+    if let Some(error) = error {
+        object.insert(
+            "error".to_string(),
+            serde_json::Value::String(error.to_string()),
+        );
+    }
+    let encoded =
+        serde_json::to_string(&serde_json::Value::Object(object)).context("encoding shell JSON")?;
+    println!("{encoded}");
+    Ok(())
+}
+
+struct CapturePaths {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for CapturePaths {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn create_capture_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+#[cfg(any(unix, windows))]
+fn capture_command_output<F, R>(f: F) -> Result<(R, String, String)>
+where
+    F: FnOnce() -> R,
+{
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    let dir = std::env::temp_dir();
+    let base = format!(
+        "frage-shell-{}-{}",
+        std::process::id(),
+        frage::util::random_hex(8)
+    );
+    let stdout_path = dir.join(format!("{base}.out"));
+    let stderr_path = dir.join(format!("{base}.err"));
+    let mut cleanup = CapturePaths { paths: Vec::new() };
+    cleanup.paths.push(stdout_path.clone());
+    let stdout_file = create_capture_file(&stdout_path).context("creating shell capture file")?;
+    cleanup.paths.push(stderr_path.clone());
+    let stderr_file = create_capture_file(&stderr_path).context("creating shell capture file")?;
+    let saved = output_capture::redirect(&stdout_file, &stderr_file)
+        .context("redirecting shell command output")?;
+    let value = f();
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    output_capture::restore(saved);
+    drop(stdout_file);
+    drop(stderr_file);
+    let stdout = std::fs::read(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read(&stderr_path).unwrap_or_default();
+    drop(cleanup);
+    Ok((
+        value,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn capture_command_output<F, R>(_f: F) -> Result<(R, String, String)>
+where
+    F: FnOnce() -> R,
+{
+    bail!("`shell --json` output capture is not supported on this platform")
+}
+
+#[cfg(windows)]
+mod output_capture {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
+    }
+
+    pub struct Saved {
+        stdout: *mut c_void,
+        stderr: *mut c_void,
+    }
+
+    pub fn redirect(stdout: &File, stderr: &File) -> io::Result<Saved> {
+        unsafe {
+            let saved_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+            let saved_stderr = GetStdHandle(STD_ERROR_HANDLE);
+            if saved_stdout.is_null()
+                || saved_stdout == INVALID_HANDLE_VALUE
+                || saved_stderr.is_null()
+                || saved_stderr == INVALID_HANDLE_VALUE
+            {
+                return Err(io::Error::other("standard stream handle is unavailable"));
+            }
+            if SetStdHandle(STD_OUTPUT_HANDLE, stdout.as_raw_handle()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if SetStdHandle(STD_ERROR_HANDLE, stderr.as_raw_handle()) == 0 {
+                let err = io::Error::last_os_error();
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, saved_stdout);
+                return Err(err);
+            }
+            Ok(Saved {
+                stdout: saved_stdout,
+                stderr: saved_stderr,
+            })
+        }
+    }
+
+    pub fn restore(saved: Saved) {
+        unsafe {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, saved.stdout);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, saved.stderr);
+        }
+    }
+}
+
+#[cfg(unix)]
+mod output_capture {
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn dup(fd: i32) -> i32;
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    pub struct Saved {
+        stdout: i32,
+        stderr: i32,
+    }
+
+    pub fn redirect(stdout: &File, stderr: &File) -> io::Result<Saved> {
+        unsafe {
+            let saved_stdout = dup(1);
+            if saved_stdout < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let saved_stderr = dup(2);
+            if saved_stderr < 0 {
+                let err = io::Error::last_os_error();
+                close(saved_stdout);
+                return Err(err);
+            }
+            if dup2(stdout.as_raw_fd(), 1) < 0 {
+                let err = io::Error::last_os_error();
+                close(saved_stdout);
+                close(saved_stderr);
+                return Err(err);
+            }
+            if dup2(stderr.as_raw_fd(), 2) < 0 {
+                let err = io::Error::last_os_error();
+                let _ = dup2(saved_stdout, 1);
+                close(saved_stdout);
+                close(saved_stderr);
+                return Err(err);
+            }
+            Ok(Saved {
+                stdout: saved_stdout,
+                stderr: saved_stderr,
+            })
+        }
+    }
+
+    pub fn restore(saved: Saved) {
+        unsafe {
+            let _ = dup2(saved.stdout, 1);
+            let _ = dup2(saved.stderr, 2);
+            let _ = close(saved.stdout);
+            let _ = close(saved.stderr);
+        }
+    }
 }
 
 fn run_script_commands(

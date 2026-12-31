@@ -227,6 +227,9 @@ enum Command {
         port: u16,
         #[arg(long)]
         allow_write: bool,
+        /// Required inside `frage shell` to acknowledge that serving blocks the shell.
+        #[arg(long)]
+        foreground: bool,
     },
     /// Start an interactive, Git-like shell exposing every non-blocking Frage command.
     Shell {
@@ -244,6 +247,9 @@ enum Command {
         /// Confirm destructive shell operations without prompting.
         #[arg(long)]
         yes: bool,
+        /// Emit machine-readable JSON Lines command results (non-interactive modes).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -397,6 +403,7 @@ fn run() -> Result<()> {
         continue_on_error,
         no_history,
         yes,
+        json,
     } = command
     {
         return shell_cli::run_shell(
@@ -406,6 +413,7 @@ fn run() -> Result<()> {
             continue_on_error,
             no_history,
             yes,
+            json,
         );
     }
     frage::device::set_process_confirmation(confirm_device.as_deref());
@@ -493,7 +501,9 @@ fn dispatch_command(repository: Option<&Path>, command: Command) -> Result<()> {
             force,
         } => cmd_sync(repository, remote.as_deref(), accept_rollback, force),
         Command::PullRequest { action } => cmd_pull_request(repository, action),
-        Command::Serve { port, allow_write } => cmd_serve(repository, port, allow_write),
+        Command::Serve {
+            port, allow_write, ..
+        } => cmd_serve(repository, port, allow_write),
         Command::Shell { .. } => bail!("`shell` cannot be nested inside an existing shell"),
     }
 }

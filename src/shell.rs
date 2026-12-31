@@ -95,8 +95,11 @@ pub fn tokenize(line: &str) -> Result<Vec<String>> {
 /// Whether a command line may be written to interactive shell history.
 ///
 /// Commands carrying credential values (recovery codes, enrollment invites,
-/// device confirmation tokens or explicit flags holding such values) are not
-/// stored at all so secrets cannot leak into the history file.
+/// device confirmation tokens, credential environment variables, common
+/// secret flags/assignments or well-known token prefixes) are not stored at
+/// all so secrets cannot leak into the history file. This is deliberately
+/// conservative: a line that merely looks sensitive is dropped rather than
+/// risking a persisted secret.
 pub fn history_entry(command: &str) -> Option<String> {
     const SECRET_PATTERNS: &[&str] = &[
         "FRAGE-REC-",
@@ -108,19 +111,95 @@ pub fn history_entry(command: &str) -> Option<String> {
         "FRAGE_RECOVERY_CODE",
         "FRAGE_ENROLLMENT_CODE",
         "FRAGE_DEVICE_CONFIRM",
+        "-----BEGIN ",
     ];
-    const SECRET_FLAGS: &[&str] = &["--code", "--recovery-code", "--enroll", "--confirm-device"];
+    const SENSITIVE_ASSIGNMENTS: &[&str] = &[
+        "password=",
+        "passwd=",
+        "passphrase=",
+        "secret=",
+        "token=",
+        "api_key=",
+        "api-key=",
+        "apikey=",
+        "access_key=",
+        "access-key=",
+        "private_key=",
+        "private-key=",
+        "authorization=",
+        "bearer ",
+    ];
+    const SECRET_FLAGS: &[&str] = &[
+        "--code",
+        "--recovery-code",
+        "--enroll",
+        "--confirm-device",
+        "--password",
+        "--passphrase",
+        "--token",
+        "--secret",
+        "--api-key",
+        "--api_key",
+        "--auth-token",
+        "--access-token",
+        "--private-key",
+    ];
+    const TOKEN_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "akia",
+        "aiza",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "sk-",
+    ];
     if SECRET_PATTERNS
         .iter()
         .any(|pattern| command.contains(pattern))
     {
         return None;
     }
+    let lowered = command.to_ascii_lowercase();
+    if SENSITIVE_ASSIGNMENTS
+        .iter()
+        .any(|pattern| lowered.contains(pattern))
+    {
+        return None;
+    }
     if let Ok(tokens) = tokenize(command) {
         for token in tokens {
+            let lower = token.to_ascii_lowercase();
             if SECRET_FLAGS
                 .iter()
-                .any(|flag| token == *flag || token.starts_with(&format!("{flag}=")))
+                .any(|flag| lower == *flag || lower.starts_with(&format!("{flag}=")))
+            {
+                return None;
+            }
+            // Catch unknown future secret-carrying flags by name as well.
+            if token.starts_with("--") {
+                let name = lower.trim_start_matches('-');
+                if name.contains("password")
+                    || name.contains("passphrase")
+                    || name.contains("secret")
+                    || name.contains("token")
+                    || name.contains("recovery")
+                    || name.contains("enroll")
+                    || name.contains("confirm-device")
+                    || name.contains("api-key")
+                    || name.contains("api_key")
+                    || name.contains("private-key")
+                {
+                    return None;
+                }
+            }
+            if TOKEN_PREFIXES
+                .iter()
+                .any(|prefix| lower.starts_with(prefix) && token.len() > prefix.len() + 3)
             {
                 return None;
             }
@@ -130,6 +209,122 @@ pub fn history_entry(command: &str) -> Option<String> {
         return None;
     }
     Some(command.to_string())
+}
+
+/// Control-flow operator connecting a shell script segment to the previous one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainOp {
+    /// Execute unconditionally (`;` or the first segment).
+    Always,
+    /// Execute only when the previous command succeeded (`&&`).
+    And,
+    /// Execute only when the previous command failed (`||`).
+    Or,
+}
+
+/// Split a shell input line into command segments joined by `;`, `&&` or `||`.
+///
+/// Operators inside single/double quotes or after an unquoted `#` comment are
+/// kept literal/ignored; backslashes and Windows paths are preserved for the
+/// normal tokenizer to handle later.
+pub fn split_command_line(line: &str) -> Result<Vec<(ChainOp, String)>> {
+    let mut segments: Vec<(ChainOp, String)> = Vec::new();
+    let mut current = String::new();
+    let mut pending_op = ChainOp::Always;
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    let mut chars = line.chars().peekable();
+
+    fn flush(
+        current: &mut String,
+        pending_op: ChainOp,
+        segments: &mut Vec<(ChainOp, String)>,
+    ) -> Result<()> {
+        let trimmed = current.trim();
+        if trimmed.is_empty() {
+            if pending_op != ChainOp::Always {
+                bail!("expected a command after `&&` or `||`");
+            }
+        } else {
+            segments.push((pending_op, trimmed.to_string()));
+        }
+        current.clear();
+        Ok(())
+    }
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                current.push(ch);
+                in_token = true;
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                current.push(ch);
+                in_token = true;
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' {
+                            current.push(chars.next().unwrap());
+                        }
+                    }
+                }
+            }
+            _ => {
+                if ch == '#' && !in_token {
+                    break;
+                }
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    current.push(ch);
+                    in_token = true;
+                    continue;
+                }
+                if ch.is_whitespace() {
+                    current.push(ch);
+                    in_token = false;
+                    continue;
+                }
+                if ch == ';' {
+                    flush(&mut current, pending_op, &mut segments)?;
+                    pending_op = ChainOp::Always;
+                    in_token = false;
+                    continue;
+                }
+                if ch == '&' && chars.peek() == Some(&'&') {
+                    chars.next();
+                    if current.trim().is_empty() {
+                        bail!("expected a command before `&&`");
+                    }
+                    flush(&mut current, pending_op, &mut segments)?;
+                    pending_op = ChainOp::And;
+                    in_token = false;
+                    continue;
+                }
+                if ch == '|' && chars.peek() == Some(&'|') {
+                    chars.next();
+                    if current.trim().is_empty() {
+                        bail!("expected a command before `||`");
+                    }
+                    flush(&mut current, pending_op, &mut segments)?;
+                    pending_op = ChainOp::Or;
+                    in_token = false;
+                    continue;
+                }
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        bail!("unterminated quote in command line");
+    }
+    flush(&mut current, pending_op, &mut segments)?;
+    Ok(segments)
 }
 
 /// Kind of active shell context.
@@ -507,6 +702,44 @@ mod tests {
         );
         assert!(history_entry("commit -m \"has FRAGE-REC- prefix\"").is_none());
         assert!(history_entry("status \"unterminated").is_none());
+        assert!(
+            history_entry("remote add origin https://user:password=abc@example.test").is_none()
+        );
+        assert!(history_entry("clone card pc --enroll token-alpha").is_none());
+        assert!(history_entry("status --encoded-value-looking-flag").is_some());
+        assert!(history_entry("status --token=ghp_abcdefghijklmnopqrstuvwxyz").is_none());
+        assert!(history_entry("status ghp_abcdefghijklmnopqrstuvwxyz").is_none());
+        assert!(history_entry("status --future-secret-option value").is_none());
+        assert!(history_entry("status --SECRET value").is_none());
+        assert!(history_entry("status task-list").is_some());
+    }
+
+    #[test]
+    fn command_line_splitter_handles_control_flow_without_touching_quotes() {
+        assert_eq!(
+            split_command_line("version && status || help").unwrap(),
+            vec![
+                (ChainOp::Always, "version".to_string()),
+                (ChainOp::And, "status".to_string()),
+                (ChainOp::Or, "help".to_string()),
+            ]
+        );
+        assert_eq!(
+            split_command_line("commit -m \"a && b; c\" ; status").unwrap(),
+            vec![
+                (ChainOp::Always, "commit -m \"a && b; c\"".to_string()),
+                (ChainOp::Always, "status".to_string()),
+            ]
+        );
+        assert_eq!(
+            split_command_line("version # comment && status").unwrap(),
+            vec![(ChainOp::Always, "version".to_string())]
+        );
+        assert!(split_command_line("version &&").is_err());
+        assert!(split_command_line("&& version").is_err());
+        assert!(split_command_line("version || || status").is_err());
+        assert!(split_command_line("commit -m \"unterminated").is_err());
+        assert!(split_command_line("   # comment").unwrap().is_empty());
     }
 
     #[test]

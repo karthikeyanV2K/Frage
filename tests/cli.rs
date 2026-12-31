@@ -3,7 +3,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use frage::crypto::KdfConfig;
 use frage::remote::{check_card, clone_repository, push_repository, CardRemote};
@@ -11,6 +12,7 @@ use frage::repository::Repository;
 use frage::store::CardStore;
 use frage::totp;
 use frage::util::{now_unix, random_hex};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
 const PASSPHRASE: &str = "correct horse battery staple 42";
 
@@ -155,6 +157,47 @@ fn cli_serve_end_to_end_login_and_overview() {
         unauthorized.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
         "{unauthorized}"
     );
+    drop(guard);
+
+    // `serve --foreground` is accepted inside the shell as an explicit
+    // blocking opt-in.
+    let mut shell_child = Command::new(env!("CARGO_BIN_EXE_frage"))
+        .args([
+            "--repository",
+            root.path.to_str().unwrap(),
+            "shell",
+            "-c",
+            "serve --foreground --port 0",
+        ])
+        .env("FRAGE_PASSPHRASE", PASSPHRASE)
+        .env("FRAGE_TOTP", &code)
+        .env("FRAGE_STATE_DIR", &state.path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = shell_child.stdout.take().unwrap();
+    let mut shell_guard = ChildGuard(shell_child);
+    let mut reader = BufReader::new(stdout);
+    let mut shell_login = None;
+    for _ in 0..20 {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        if read == 0 {
+            break;
+        }
+        if let Some(url) = line.trim().strip_prefix("One-time login URL: ") {
+            shell_login = Some(url.to_string());
+            break;
+        }
+    }
+    if shell_login.is_none() {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = shell_guard.0.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        panic!("shell serve --foreground did not print a login URL; stderr: {stderr}");
+    }
 }
 
 #[test]
@@ -1217,11 +1260,9 @@ fn cli_shell_help_meta_commands_and_refusals() {
 
     let (ok, _stdout, stderr) = run_frage(&["shell", "-c", "serve"], &[], &state.path);
     assert!(!ok);
-    assert!(
-        stderr.contains("blocking foreground web server"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("`serve` blocks the shell"), "{stderr}");
     assert!(stderr.contains("separate terminal"), "{stderr}");
+    assert!(stderr.contains("serve --foreground"), "{stderr}");
 
     let (ok, stdout, stderr) = run_frage(&["shell", "-c", "shell"], &[], &state.path);
     assert!(!ok);
@@ -1536,4 +1577,300 @@ fn cli_shell_rejects_initial_path_conflicts_and_invalid_ttl() {
     );
     assert!(!ok);
     assert!(stderr.contains("FRAGE_SHELL_UNLOCK_TTL"), "{stderr}");
+}
+
+fn pty_wait_for_count(
+    rx: &mpsc::Receiver<Vec<u8>>,
+    output: &mut String,
+    needle: &str,
+    count: usize,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if output.matches(needle).count() >= count {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            panic!("timed out waiting for {count} occurrence(s) of {needle:?}; output: {output:?}");
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(bytes) => output.push_str(&String::from_utf8_lossy(&bytes)),
+            Err(_) => {
+                panic!(
+                    "timed out waiting for {count} occurrence(s) of {needle:?}; output: {output:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_shell_interactive_tty_prompt_unlock_and_history() {
+    let root = TempDir::new("shell-pty-repo");
+    let state = TempDir::new("shell-pty-state");
+    let secret = totp::generate_secret();
+    let mut repo =
+        Repository::initialize_local(&root.path, PASSPHRASE, &secret[..], KdfConfig::for_tests())
+            .unwrap();
+    fs::write(root.path.join("base.txt"), "base\n").unwrap();
+    repo.add_paths(&["base.txt".to_string()]).unwrap();
+    repo.commit("base commit", "alice").unwrap();
+    drop(repo);
+    let code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let history = state.path.join("shell_history");
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 40,
+            cols: 240,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_frage"));
+    command.arg("shell");
+    command.arg(&root.path);
+    command.env("FRAGE_STATE_DIR", &state.path);
+    command.env("FRAGE_HISTORY_FILE", &history);
+    command.env_remove("FRAGE_PASSPHRASE");
+    command.env_remove("FRAGE_TOTP");
+    command.env_remove("FRAGE_SHELL_NO_HISTORY");
+    command.env_remove("FRAGE_SHELL_YES");
+    command.env_remove("FRAGE_SHELL_UNLOCK_TTL");
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let writer: std::sync::Arc<std::sync::Mutex<Box<dyn Write + Send>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(pair.master.take_writer().unwrap()));
+    let reader_writer = std::sync::Arc::clone(&writer);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    // ConPTY/rustyline query the terminal cursor position with
+                    // DSR (ESC[6n); a real terminal emulator answers it.
+                    if chunk.windows(4).any(|window| window == b"\x1b[6n") {
+                        if let Ok(mut out) = reader_writer.lock() {
+                            let _ = out.write_all(b"\x1b[1;1R");
+                            let _ = out.flush();
+                        }
+                    }
+                    if tx.send(chunk.to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let timeout = Duration::from_secs(30);
+    let mut output = String::new();
+    let name = root.path.file_name().unwrap().to_string_lossy().to_string();
+    let prompt = format!("frage [{name}] main>");
+
+    let write_input = |text: &str| {
+        let mut out = writer.lock().unwrap();
+        out.write_all(text.as_bytes()).unwrap();
+        out.flush().unwrap();
+    };
+
+    // With no environment credentials, the interactive shell prompts for
+    // passphrase + TOTP to display the branch in the prompt.
+    pty_wait_for_count(&rx, &mut output, "Repository passphrase:", 1, timeout);
+    write_input(&format!("{PASSPHRASE}\r"));
+    pty_wait_for_count(&rx, &mut output, "Current 6-digit TOTP code:", 1, timeout);
+    write_input(&format!("{code}\r"));
+    pty_wait_for_count(&rx, &mut output, &prompt, 1, timeout);
+
+    // Exercise line editing/history plus secret filtering under a real PTY.
+    write_input("version\r");
+    pty_wait_for_count(&rx, &mut output, "frage 0.1.0", 1, timeout);
+    pty_wait_for_count(&rx, &mut output, &prompt, 2, timeout);
+
+    write_input("help --secret value\r");
+    pty_wait_for_count(&rx, &mut output, "unknown command for help", 1, timeout);
+    pty_wait_for_count(&rx, &mut output, &prompt, 3, timeout);
+
+    write_input("exit\r");
+    let exit_deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "interactive shell did not exit; output: {output:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "interactive shell failed: {output:?}");
+    drop(writer);
+    drop(pair.master);
+    let _ = reader_thread.join();
+
+    let history_text = fs::read_to_string(&history).unwrap_or_default();
+    assert!(
+        history_text.contains("version"),
+        "history missing normal command: {history_text:?}"
+    );
+    assert!(
+        !history_text.contains("--secret"),
+        "history leaked filtered secret command: {history_text:?}"
+    );
+    assert!(
+        !history_text.contains(PASSPHRASE),
+        "history leaked passphrase: {history_text:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&history).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "history file must be user-only");
+    }
+}
+
+#[test]
+fn cli_shell_scripting_control_flow_operators() {
+    let state = TempDir::new("shell-chain-state");
+
+    // `||` runs after failure; the chain recovers and reports success.
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", "-c", "bogus-command || version && version"],
+        &[],
+        &state.path,
+    );
+    assert!(ok, "fallback chain failed: stdout={stdout} stderr={stderr}");
+    assert_eq!(stdout.matches("frage 0.1.0").count(), 2, "stdout={stdout}");
+    assert!(
+        stderr.contains("unrecognized subcommand"),
+        "stderr={stderr}"
+    );
+
+    // `;` always continues; the final command determines the line status.
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", "-c", "bogus-command ; version"],
+        &[],
+        &state.path,
+    );
+    assert!(
+        ok,
+        "semicolon chain failed: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(stdout.matches("frage 0.1.0").count(), 1, "stdout={stdout}");
+    assert!(
+        stderr.contains("unrecognized subcommand"),
+        "stderr={stderr}"
+    );
+
+    // `&&` short-circuits and preserves nonzero status when the chain ends failed.
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", "-c", "version && bogus-command"],
+        &[],
+        &state.path,
+    );
+    assert!(
+        !ok,
+        "failed && chain should fail: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(stdout.matches("frage 0.1.0").count(), 1, "stdout={stdout}");
+    assert!(
+        stderr.contains("unrecognized subcommand"),
+        "stderr={stderr}"
+    );
+
+    let (ok, stdout, stderr) = run_frage(&["shell", "-c", "version &&"], &[], &state.path);
+    assert!(!ok);
+    assert!(stdout.is_empty(), "stdout={stdout}");
+    assert!(stderr.contains("expected a command"), "stderr={stderr}");
+}
+
+#[test]
+fn cli_shell_json_output_mode_reports_structured_results() {
+    let state = TempDir::new("shell-json-state");
+
+    let (ok, stdout, stderr) = run_frage(&["shell", "--json", "-c", "version"], &[], &state.path);
+    assert!(ok, "stdout={stdout} stderr={stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "stdout={stdout}");
+    let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(record["command"], "version");
+    assert_eq!(record["ok"], true);
+    assert!(record["stdout"].as_str().unwrap().contains("frage 0.1.0"));
+    assert_eq!(record["stderr"], "");
+    assert!(record.get("error").is_none());
+
+    // Failures are captured into the JSON record and the exit status reflects
+    // the failed chain; normal command output never leaks as raw text.
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", "--json", "-c", "version && bogus-command"],
+        &[],
+        &state.path,
+    );
+    assert!(!ok, "stdout={stdout} stderr={stderr}");
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{err}: {line}")))
+        .collect();
+    assert_eq!(records.len(), 2, "stdout={stdout}");
+    assert_eq!(records[0]["command"], "version");
+    assert_eq!(records[0]["ok"], true);
+    assert!(records[0]["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("frage 0.1.0"));
+    assert_eq!(records[1]["command"], "bogus-command");
+    assert_eq!(records[1]["ok"], false);
+    assert!(records[1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unrecognized subcommand"));
+    assert!(
+        stderr.contains("unrecognized subcommand"),
+        "stderr={stderr}"
+    );
+
+    // `||` recovery is reflected per segment; skipped segments have no record.
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", "--json", "-c", "bogus-command || version"],
+        &[],
+        &state.path,
+    );
+    assert!(ok, "stdout={stdout} stderr={stderr}");
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2, "stdout={stdout}");
+    assert_eq!(records[0]["ok"], false);
+    assert_eq!(records[1]["command"], "version");
+    assert_eq!(records[1]["ok"], true);
+
+    // Parse errors are also reported as a single structured failure record.
+    let (ok, stdout, stderr) =
+        run_frage(&["shell", "--json", "-c", "version &&"], &[], &state.path);
+    assert!(!ok, "stdout={stdout} stderr={stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "stdout={stdout}");
+    let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(record["ok"], false);
+    assert!(record["error"]
+        .as_str()
+        .unwrap()
+        .contains("expected a command"));
+
+    // Piped scripts use the same JSON Lines contract.
+    let (ok, stdout, stderr) = run_frage_stdin(&["shell", "--json"], &[], &state.path, "version\n");
+    assert!(ok, "stdout={stdout} stderr={stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "stdout={stdout}");
+    let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(record["command"], "version");
+    assert_eq!(record["ok"], true);
 }

@@ -30,3 +30,6 @@ sha1 = "0.10"
 similar = "2"
 thiserror = "1"
 zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+portable-pty = "0.9"
