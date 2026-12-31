@@ -19,6 +19,7 @@ pub mod raw;
 pub mod remote;
 pub mod repository;
 pub mod session;
+pub mod shell;
 pub mod store;
 pub mod superblock;
 pub mod totp;

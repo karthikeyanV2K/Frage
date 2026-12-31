@@ -2,7 +2,7 @@
 
 Frage is a local, encrypted, GitHub-style repository designed around a removable SD card or USB drive as the central remote, while the working repository and working tree stay on the PC/laptop SSD.
 
-> **Status: v0.1 file, raw-image, seekable block-container and explicit device-mode implementation.** The main local repository workflow (including linear rebase and interactive merge/rebase conflict resolution), card sync (with rollback detection, branch/tag deletion propagation, staged segment publication and `--force` reconciliation), content chunk deduplication, card and local compaction, pull requests, corruption checks/recovery, recovery codes, passphrase change/reset, per-device enrollment/revocation, full data-key rotation/re-encryption, hardened raw-image storage, a seekable fixed-block container with journal/preallocation, an explicitly confirmed physical block-device backend, and a local web interface with file editing, commits and card push are implemented and tested. A post-implementation hardening audit added file-mode lock ownership for the full store/remote lifecycle, stricter raw first-publication recovery, block-container bounds/allocation/drift validation, re-probed device identity with fail-closed OS probes, and target preflight before credential enrollment output. The on-card format is still early and has not had an independent security audit; see [SECURITY.md](SECURITY.md) for the non-independent self-audit and residual risks. Physical device mode is opt-in and uses best-effort OS safety probes; automated tests cover refusal paths and image-backed block containers only, with no destructive physical-device test. The planned Git-like `frage shell` is not implemented yet. See [Limitations](#limitations) and [ROADMAP.md](ROADMAP.md) for the remaining hardening and CLI shell plan.
+> **Status: v0.1 file, raw-image, seekable block-container and explicit device-mode implementation.** The main local repository workflow (including linear rebase and interactive merge/rebase conflict resolution), card sync (with rollback detection, branch/tag deletion propagation, staged segment publication and `--force` reconciliation), content chunk deduplication, card and local compaction, pull requests, corruption checks/recovery, recovery codes, passphrase change/reset, per-device enrollment/revocation, full data-key rotation/re-encryption, hardened raw-image storage, a seekable fixed-block container with journal/preallocation, an explicitly confirmed physical block-device backend, and a local web interface with file editing, commits and card push are implemented and tested. A post-implementation hardening audit added file-mode lock ownership for the full store/remote lifecycle, stricter raw first-publication recovery, block-container bounds/allocation/drift validation, re-probed device identity with fail-closed OS probes, and target preflight before credential enrollment output. The on-card format is still early and has not had an independent security audit; see [SECURITY.md](SECURITY.md) for the non-independent self-audit and residual risks. Physical device mode is opt-in and uses best-effort OS safety probes; automated tests cover refusal paths and image-backed block containers only, with no destructive physical-device test. A Git-like interactive `frage shell` is implemented with local/card prompt context, builtins, history, tab completion, scripted and one-shot execution, destructive-command confirmation, and an in-memory credential cache with idle expiry. See [Limitations](#limitations) and [ROADMAP.md](ROADMAP.md) for the remaining hardening and CLI roadmap gaps.
 
 ## What works
 
@@ -42,6 +42,13 @@ Frage is a local, encrypted, GitHub-style repository designed around a removable
   - Read-only overview, commits, commit detail with diff, tree/blob browser, branches, tags and pull request pages.
   - Session-cookie authentication using local-PC session tokens; one-time login URL printed by `frage serve`.
   - Optional `--allow-write` enables PR comment, review, merge and close actions, creating/overwriting and deleting working-tree files, staging, committing, and pushing to the configured card remote, all through CSRF-protected forms. Pushes from the web server use the unlocked local data key, so the server never stores the passphrase or TOTP secret. Repository paths are normalized and `.frage/` metadata is never editable from the browser; binary/large files stay CLI-only.
+- **Interactive shell (`frage shell`)**
+  - Git-like REPL with local repository, file/raw/block/device card context detection, context-aware prompt (`frage> `, `frage [name] branch> `, pending merge/rebase indicator, `frage [name] card> `), builtins (`help`, `clear`, `pwd`, `context`, `open`/`use`/`cd`, `close`, `lock`, `exit`/`quit`, Ctrl+D), and tab completion for commands, branches, tags and paths.
+  - Exposes all non-blocking CLI commands with the same parser semantics; `serve` is refused with a hint to run it in a separate terminal and nested `shell` is rejected. Bare `branch`, `tag`, `remote` and `pull-request` list entries like Git. Context-aware path injection targets commands at the open local repository or card; local-only commands require a local context or explicit `--repository`.
+  - Scripted/non-TTY input reads line-by-line without prompts or history, stops at the first failure unless `--continue-on-error` is passed, and exits nonzero on failure. Repeatable `--command`/`-c` runs one-shot commands. `init`, `format` and `clone` adopt the resulting repository/card as context on success.
+  - Destructive commands (`format`, `rotate-key`, `compact`, `recover`, `push --force`, `pull --force`, `sync --force`, `device revoke`) require typed confirmation unless `--yes` or `FRAGE_SHELL_YES` is set; non-TTY runs fail clearly without it.
+  - Interactive line editing/history uses `rustyline`; history defaults to the local state directory (`shell_history`), honors `FRAGE_HISTORY_FILE`/`FRAGE_SHELL_NO_HISTORY`/`--no-history`, is created user-only on Unix, and excludes commands carrying recognized secrets (recovery/enrollment codes, device-confirmation tokens and credential flags/prefixes). Piped and one-shot modes never load or write history.
+  - In-memory credential cache holds passphrase/TOTP values in zeroizing strings only for the active context, expires after idle `FRAGE_SHELL_UNLOCK_TTL` seconds (default 900; 0 disables caching), caps cached TOTP validity at 20 seconds without extending on read, clears on context switch/`close`/`lock` and after credential-changing commands, and is disabled for mixed-target commands (`push`, `pull`, `sync`, `clone`, `format`, `init`) or commands aimed at another path. Nothing is persisted to disk or added to process arguments.
 
 ## Quick start
 
@@ -158,7 +165,49 @@ frage --repository C:\work\my-project serve --port 7070
 frage --repository C:\work\my-project serve --port 7070 --allow-write
 ```
 
-Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_NEW_PASSPHRASE` (new passphrase for change/reset/enrollment; for `rotate-key`, omitting it keeps the current passphrase while still rotating the data key), `FRAGE_RECOVERY_CODE`, `FRAGE_ENROLLMENT_CODE`, `FRAGE_AUTHOR`, `FRAGE_STATE_DIR` (local session/device state directory), `FRAGE_DEVICE_CONFIRM` (exact typed physical-device confirmation token; equivalent to global `--confirm-device`), and `FRAGE_LOCK_TIMEOUT_MS` / `FRAGE_LOCK_STALE_SECS` (sidecar lock wait and stale-reclaim thresholds). Without `FRAGE_PASSPHRASE`/`FRAGE_TOTP` (or the relevant code variable), the CLI prompts on the terminal. Device mode still requires explicit confirmation; `FRAGE_DEVICE_CONFIRM` does not bypass any refusal.
+Interactive shell:
+
+```powershell
+# Open a local repository or card directly, or start with no context:
+frage shell C:\work\my-project
+frage shell E:\
+frage shell
+
+# Example session with a local repository context:
+frage> open C:\work\my-project
+Opened local repository [my-project] at C:\work\my-project.
+frage [my-project] main> status
+frage [my-project] main> add .
+frage [my-project] main> commit -m "first change"
+frage [my-project] main> branch
+frage [my-project] main> branch create feature
+frage [my-project] main> switch feature
+frage [my-project] feature> log --all --limit 5
+frage [my-project] feature> check
+frage [my-project] feature> lock
+frage [my-project] feature> exit
+
+# Card context prompt and card-targeted commands:
+frage> open E:\
+Opened card repository [sd card] at E:\.
+frage [sd card] card> check
+frage [sd card] card> device list
+frage [sd card] card> close
+
+# Non-interactive piped script (no prompts/history; stops on first error unless --continue-on-error):
+@"
+status
+add .
+commit -m "from script"
+"@ | frage shell --repository C:\work\my-project
+
+# Repeatable one-shot commands:
+frage shell C:\work\my-project -c "status" -c "branch" -c "compact --local --yes"
+```
+
+Shell builtins are `help [command]`, `clear`, `pwd`, `context`, `open <path>`/`use`/`cd`, `close`, `lock`, `exit`/`quit`, and Ctrl+D. The shell understands quoted arguments and Windows paths, accepts `-m`/`--message` as defined by the normal CLI, and treats bare `branch`, `tag`, `remote` and `pull-request` as their `list` subcommands. Destructive commands prompt for `yes` on a TTY unless `--yes` or `FRAGE_SHELL_YES=1` is given; piped/non-TTY scripts must opt in with `--yes`/`FRAGE_SHELL_YES`. `serve` and nested `shell` are intentionally refused.
+
+Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_NEW_PASSPHRASE` (new passphrase for change/reset/enrollment; for `rotate-key`, omitting it keeps the current passphrase while still rotating the data key), `FRAGE_RECOVERY_CODE`, `FRAGE_ENROLLMENT_CODE`, `FRAGE_AUTHOR`, `FRAGE_STATE_DIR` (local state directory, including default shell history), `FRAGE_DEVICE_CONFIRM` (exact typed physical-device confirmation token; equivalent to global `--confirm-device`), `FRAGE_LOCK_TIMEOUT_MS` / `FRAGE_LOCK_STALE_SECS` (sidecar lock wait and stale-reclaim thresholds), and shell controls `FRAGE_SHELL_UNLOCK_TTL` (credential-cache idle seconds, default 900, `0` disables caching), `FRAGE_SHELL_YES` (confirm destructive shell commands without prompting), `FRAGE_SHELL_NO_HISTORY`, and `FRAGE_HISTORY_FILE`. Without `FRAGE_PASSPHRASE`/`FRAGE_TOTP` (or the relevant code variable), the CLI prompts on the terminal (hidden input). Device mode still requires explicit confirmation; `FRAGE_DEVICE_CONFIRM` does not bypass any refusal.
 
 ## Command reference
 
@@ -199,6 +248,7 @@ Automation environment variables: `FRAGE_PASSPHRASE`, `FRAGE_TOTP`, `FRAGE_NEW_P
 | `frage sync [remote] [--accept-rollback] [--force]` | Pull, then push |
 | `frage pull-request create/list/show/comment/review/merge/close` | Manage pull requests |
 | `frage serve [--port 7070] [--allow-write]` | Serve the local web interface on `127.0.0.1` |
+| `frage shell [<path>] [--repository <path>] [-c/--command <line>]... [--continue-on-error] [--no-history] [--yes]` | Start the interactive Git-like shell, or run scripted/one-shot shell commands; exposes all commands except `serve` and nested `shell` |
 
 All commands use full names; there are no shortened aliases.
 
@@ -335,11 +385,12 @@ Passphrase ──Argon2id──► key-encryption key ──► unwrap data key
 - **Key rotation clears credential slots:** `frage rotate-key` drops device credential slots, recovery codes and pending enrollment invites; regenerate recovery codes and re-enroll devices afterwards. The TOTP secret is preserved and not changed by rotation.
 - **Local and card keys rotate separately; web push caveat:** rotating a card does not re-encrypt local `.frage` objects or change local credentials, so existing clones keep unlocking locally with their old local passphrase/device credential. CLI pull/push/sync unlock the card with its passphrase/TOTP and stay compatible because object IDs are stable, but `frage serve --allow-write` pushes with the unlocked local data key, so web push fails against a card rotated to a different key until that PC is re-cloned from the rotated card. Rotating a local repository only changes that PC's local key and envelope; run `rotate-key` on the card and each local repository when both should rotate.
 - **Key rotation rollback is mostly in-process:** card rotation restores snapshotted envelope/superblocks/metadata on in-process publication errors, exports raw images once at the end, and rewrites block-container blocks under the new key before journaled superblock publication (old blocks remain authoritative until publication). Sidecar locks now serialize cooperating processes on card targets, but rotation cleanup itself has no full multi-file crash journal: a crash during publication/cleanup may still leave orphaned segments/metadata or `.frage-rotate-*`/`.frage-backup-*` siblings and require `check`/`recover` or re-running. Rotation removes old card/local material on success best-effort; copies in filesystem snapshots, card backups or flash wear-leveling are outside its control.
+- **Shell limitations:** the interactive prompt updates branch/pending context after commands by reopening the local repository with cached or environment credentials; without cached credentials it shows `?` until a credential-using command or `context` can refresh it. Credential caching is per-shell process memory only and is disabled for mixed-target commands (`push`, `pull`, `sync`, `clone`, `format`, `init`) and commands aimed at a different explicit path; passphrase TTL slides on use while cached TOTP is capped at 20 seconds. Secret-bearing commands are filtered from history for recognized credential prefixes/flags, but the shell cannot detect arbitrary secrets typed into ordinary arguments (for example a password inside a commit message). History is not written by piped/one-shot execution and can be disabled or redirected via environment/flag. `serve` must be run outside the shell, and the shell does not add `--json` output or script control flow beyond line-by-line execution and `--continue-on-error`.
 - **No independent security audit**; see [SECURITY.md](SECURITY.md) for the non-independent self-audit scope, findings, test evidence and production-readiness caveats. Treat this as an early implementation.
 
 ## Future work
 
-See [ROADMAP.md](ROADMAP.md) for the complete future completion, fixes and hardening plan: gap register with priorities/acceptance criteria, storage options A–E implementation status and remaining gaps (salvage, migration tooling, performance and real-device validation), web/crash-safety/security hardening, and the planned Git-like interactive `frage shell` terminal REPL.
+See [ROADMAP.md](ROADMAP.md) for the complete future completion, fixes and hardening plan: gap register with priorities/acceptance criteria, storage options A–E implementation status and remaining gaps (salvage, migration tooling, performance and real-device validation), web/crash-safety/security hardening, and remaining CLI items (`--json`, non-interactive format/init enrollment, `doctor`, job-control/scripting polish) now that the interactive `frage shell` baseline is implemented.
 
 ## Build and test
 
@@ -350,7 +401,7 @@ cargo clippy --all-targets
 cargo run -- version
 ```
 
-Current test suite (105 tests: 49 library unit + 8 foundation + 37 workflow + 3 web + 8 CLI) covers:
+Current test suite (118 tests: 55 library unit + 8 foundation + 37 workflow + 3 web + 15 CLI) covers:
 
 - Foundation: key envelopes (including one-corrupt-copy fallback, tamper rejection, and data-key rotation preserving the object-ID key/TOTP secret while clearing slots), superblocks (including one-corrupt-copy fallback), TOTP window, local session isolation, refusal to initialize over an existing repository, and the file-mode lock lifecycle (held by `initialize`/`open`/`CardRemote`, reentrant same-thread, conflicting from another thread, removed when the last handle drops).
 - Local workflow: init, add/status/commit, log/show/diff/restore, branch/switch, fast-forward and three-way merge, conflict rejection, linear rebase onto updated upstream (commit metadata/parent rewrites, combined tree, up-to-date/fast-forward cases, dirty/conflict/merge-commit guards), tags, PR comments/reviews/merge/close, local check, encrypted local state, tampered-state rejection, and local data-key rotation (object IDs/object files/state/index/branches/tags/PRs preserved, objects and state re-encrypted, new passphrase/TOTP works, old passphrase/device/recovery/invite credentials fail).
@@ -365,4 +416,6 @@ Current test suite (105 tests: 49 library unit + 8 foundation + 37 workflow + 3 
 - Recovery: legacy envelope deserialization, corrupt newest metadata fallback, single corrupt metadata mirror repair, single corrupt superblock repair, single corrupt key-envelope repair, tampered segment detection; local and card recovery-code generation/rotation/TOTP reveal/passphrase reset, passphrase change preserving slots, device invite/claim/one-time consumption/expiry/device unlock/revocation, clone with recovery code or enrollment, and rotation clearing/invalidating recovery codes, device slots and pending enrollment invites while preserving TOTP.
 - Web: session login/cookie auth, overview/commits/commit diff/tree/blob/branches/tags/PR pages, HTML escaping, CSRF rejection, PR comment/review/merge actions, read-only mode rejection, logout revocation, and `--allow-write` file creation/edit/delete staging, path-traversal/`.frage` rejection, commit and key-based push to a card.
 - Interactive conflict resolution: merge conflict markers and persisted encrypted pending state blocking commit/branch/merge/rebase/pull/push, staging resolutions and deletion resolution for modify/delete conflicts, `--abort` restoring the target tree, binary conflicts keeping ours bytes while still needing explicit staging, non-checked-out target merges staying atomic, and multi-commit rebase replay that stops on each conflicting commit, continues to completion and aborts back to the original tip.
+- Shell unit tests (`src/shell.rs`): tokenizer quotes/comments/Windows paths/errors, history secret-pattern and flag filtering, prompt formats (no context, local branch/pending, card, nested `FRAGE` card), credential-cache scope separation, idle expiry, fixed TOTP cap, zero-TTL disable and clear, and context detection/ancestor climb for local, file/raw/block cards and device paths.
+- Shell CLI end-to-end: scripted local workflow via piped stdin (open/context/status/add/commit/branch/switch/merge/tag/log/show/pull-request/check/compact/close/exit), branch-context refresh, shorthand list commands, one-shot `-c`, meta commands/help and `serve`/nested-shell refusal, script stop-on-error and `--continue-on-error`, destructive confirmation/`--yes`/`FRAGE_SHELL_YES`, card context injection/local-only guards/compact/recovery/clone/device-revoke, non-interactive no-history behavior, initial path conflict and invalid TTL rejection.
 - CLI end-to-end: spawns the built `frage` binary for `format` validation/device safety guards and format target preflight (existing file/raw/block targets and too-small block capacity rejected before any TOTP/secret enrollment output, with targets left untouched), `serve --port 0` (one-time login URL, HTTP login, overview, commits, tree/blob and unauthenticated rejection), for `compact <card>` (verifies output and resulting card generation), for `rebase main` (verifies output, rewritten branch tip and clean materialized worktree), for interactive `merge`/`rebase` `--continue`/`--abort` (conflict exit status, status output with unresolved paths, resolution + staging + completion or abort), for `rotate-key` on a local repository (with `FRAGE_NEW_PASSPHRASE`; old passphrase/recovery code fail, new passphrase reopens with preserved IDs/refs and data) and on a card without `FRAGE_NEW_PASSPHRASE` (keeps current passphrase, rotates generation, clears recovery codes, old and fresh clones verify) and for the recovery/device/passphrase flow (generate/unlock/totp, recovery clone, invite + enrollment clone, list, passphrase change/reset and device revoke). On Windows the `serve` spawn can be slow and the CLI recovery flow uses production Argon2id (around 50 seconds on some machines); the other tests complete in a few seconds.

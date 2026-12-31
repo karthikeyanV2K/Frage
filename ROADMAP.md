@@ -1,8 +1,8 @@
 # Frage Future Completion, Fixes and Hardening Roadmap
 
-Status: living planning document after v0.1 (`acc7994`), updated after the storage-mode A–E and locking/journal hardening work. This captures known gaps/limitations from `SECURITY.md`, `README.md`, `CHECKLIST.md`, plus additional engineering gaps identified while reviewing the codebase. Items marked implemented below are baseline implementations with automated tests; the rest remain plans and are not claims that they exist yet.
+Status: living planning document after v0.1 (`acc7994`), updated after the storage-mode A–E and locking/journal hardening work and the interactive `frage shell` baseline. This captures known gaps/limitations from `SECURITY.md`, `README.md`, `CHECKLIST.md`, plus additional engineering gaps identified while reviewing the codebase. Items marked implemented below are baseline implementations with automated tests; the rest remain plans and are not claims that they exist yet.
 
-Current status baseline: 105 tests passing, non-independent self-audit only, file/raw-image/seekable block-container modes implemented, explicit physical device mode implemented behind confirmation/safety gates with image-backed/refusal tests only (no destructive hardware validation), cooperative sidecar locks (file-mode handles retain their lock across the store/remote lifecycle; Windows case-insensitive vs Unix case-sensitive device lock paths) and raw/block journals/backups implemented, plus post-implementation hardening (format target/device preflight before credential enrollment output, raw first-publication recovery refusal, block payload/index bounds, unique-reference/disjoint-allocation validation, same-generation drift refusal, re-probed device identity with fail-closed OS probes). Automatic salvage/migration/performance work and the Git-like `frage shell` still planned.
+Current status baseline: 118 tests passing, non-independent self-audit only, file/raw-image/seekable block-container modes implemented, explicit physical device mode implemented behind confirmation/safety gates with image-backed/refusal tests only (no destructive hardware validation), cooperative sidecar locks (file-mode handles retain their lock across the store/remote lifecycle; Windows case-insensitive vs Unix case-sensitive device lock paths) and raw/block journals/backups implemented, plus post-implementation hardening (format target/device preflight before credential enrollment output, raw first-publication recovery refusal, block payload/index bounds, unique-reference/disjoint-allocation validation, same-generation drift refusal, re-probed device identity with fail-closed OS probes), and a Git-like interactive/scripted `frage shell` baseline (context prompts, builtins, history/completion, scripted/one-shot modes, destructive confirmation and in-memory credential cache). Automatic salvage/migration/performance work and remaining CLI items (`--json`, non-interactive format/init enrollment, `doctor`, full testable parser API, completions/man pages, shell job control/control flow) remain planned.
 
 ---
 
@@ -89,8 +89,8 @@ Priority scale: **P0** = must fix before calling hardened; **P1** = high value /
 
 | ID | Gap | Risk | Fix plan | Acceptance criteria | Priority |
 |---|---|---|---|---|---|
-| CLI-01 | **No Git-like interactive Frage shell** | Users must retype `frage` per command; branch/check workflows less fluid | Implement `frage shell` REPL (section 4) wrapping all existing commands with context prompt/history/help/completion and safe credential handling | Interactive and piped E2E tests; all subcommands reachable; no secrets in history/log; `--help` docs | P0 |
-| CLI-02 | Monolithic `src/main.rs` owns CLI parsing/dispatch | Harder to test/refactor for shell/library | Split CLI parser/dispatch into `src/cli.rs` (or module tree) with testable `execute(args, context)`; keep binary thin | No behavior regression; unit tests call parser/dispatch; existing CLI tests pass | P0 |
+| CLI-01 | **No Git-like interactive Frage shell** | Users must retype `frage` per command; branch/check workflows less fluid | **Baseline implemented:** `frage shell [<path>]` / `--repository` REPL plus piped and repeatable `-c` one-shot modes, local/card context prompts, builtins, completion/history, broad CLI command wrapping, shorthand lists, destructive confirmation and zeroizing in-memory credential cache (section 4). Remaining: TTY interactive automation, broader script control flow/job control, `--json` integration, history filter is pattern-based only | Piped/one-shot and unit E2E tests pass; all non-blocking subcommands reachable (`serve`/nested `shell` intentionally refused); recognized secrets filtered from history; docs updated; interactive TTY smoke/manual check only | P0 |
+| CLI-02 | Monolithic `src/main.rs` owns CLI parsing/dispatch | Harder to test/refactor for shell/library | **Partially implemented:** clap definitions/dispatch moved to `src/cli.rs` with thin `src/main.rs`, shell runtime separated into `src/shell_cli.rs`, pure primitives in `src/shell.rs`. Remaining: expose a testable `execute(args, context)` API and move shared parsing/dispatch under the library if needed | No behavior regression; existing CLI tests pass; library-level parser/dispatch tests still future | P0 |
 | CLI-03 | Non-interactive `format`/`init` awkward because TOTP secret is generated then confirmed via console | Automation needs helper/pty | Add documented non-interactive enrollment: `FRAGE_TOTP_SECRET`/secret file or `--print-enrollment-secret` paired with confirmation flag, with clear security warning; shell flow still prompts securely | CLI test formats card non-interactively without helper binary | P1 |
 | CLI-04 | Output not machine-readable | Scripting hard | Add `--json` for `status`, `check`, `log`, `branch`, `pull-request`, sync/rotate reports; stable schemas | JSON schema tests; human output unchanged | P1 |
 | CLI-05 | No `doctor`/self-test/diagnostics command | Troubleshooting difficult | Add `frage doctor [path]` checking permissions, locks, temp space, card filesystem, format version, orphan files, session store, without exposing secrets | Tests for healthy and damaged fixtures | P2 |
@@ -211,7 +211,12 @@ Requirement: `frage shell` should feel like a Git-style interactive terminal and
 - Prompt shows repo path/branch/card context and updates immediately after branch/switch/commit/merge/rebase/check/rotate.
 - Piped non-interactive scripts work and return correct exit status.
 - No secret is echoed, written to history/log files, or left in process args.
-- Existing 105 tests still pass; new shell tests added.
+- Existing baseline tests still pass; new shell unit and CLI E2E tests added (current total: 118).
+
+### 4.4 Implementation status (baseline complete)
+- **Implemented:** `src/shell.rs` (tokenizer, history filter, context detection/ancestor climb, prompt formatting, credential cache with unit tests), `src/shell_cli.rs` (interactive/piped/one-shot runtime, builtins, context-aware path injection, shorthand expansion, completion, destructive confirmation, history/rustyline, cache policy), `src/cli.rs` (clap `Shell` command, shared parsing/dispatch/credential helpers), thin `src/main.rs`; README/CHECKLIST/SECURITY/ROADMAP updated; 7 shell CLI E2E tests plus 6 shell unit tests added (118 total passing).
+- **Accepted behavior choices:** `serve` is refused inside the shell with a separate-terminal hint; nested `shell` is refused; destructive commands require TTY confirmation or `--yes`/`FRAGE_SHELL_YES`; non-TTY destructive commands fail; `init`/`format`/`clone` adopt the resulting context; local-only commands in card context require explicit `--repository`; secret filter covers recognized credential prefixes/flags.
+- **Remaining gaps (honest):** TTY interactive editing/history is covered by unit formatting tests and the rustyline integration but not an automated pseudo-terminal test; history filtering cannot detect arbitrary secrets in ordinary arguments; prompt branch/pending refresh needs cached or environment credentials; no shell `--json`, job control, scripting control flow, or `serve --foreground`; `execute(args, context)` library-level parser/dispatch API remains future CLI-02 work.
 
 ---
 
@@ -219,7 +224,7 @@ Requirement: `frage shell` should feel like a Git-style interactive terminal and
 
 ### Milestone A — CLI shell and UX foundation
 - CLI-01, CLI-02, CLI-03, CLI-04, CLI-05.
-- Deliver `frage shell`, testable CLI module, `--json`, non-interactive init/format path, `doctor`.
+- `frage shell` baseline delivered; remaining work: finish testable library CLI module (`execute(args, context)`), `--json`, non-interactive init/format enrollment path, `doctor`, and shell polish.
 - Reason: improves usability/testing for everything that follows and directly addresses the user request.
 
 ### Milestone B — Reliability and crash safety

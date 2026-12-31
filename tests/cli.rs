@@ -1006,3 +1006,534 @@ fn cli_format_preflight_rejects_existing_targets_before_totp() {
     );
     assert!(!tiny.exists());
 }
+
+fn run_frage_stdin(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    state: &std::path::Path,
+    script: &str,
+) -> (bool, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_frage"));
+    command
+        .args(args)
+        .env("FRAGE_STATE_DIR", state)
+        .env_remove("FRAGE_NEW_PASSPHRASE")
+        .env_remove("FRAGE_DEVICE_CONFIRM")
+        .env_remove("FRAGE_SHELL_YES")
+        .env_remove("FRAGE_SHELL_NO_HISTORY")
+        .env_remove("FRAGE_HISTORY_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+fn shell_quote(path: &std::path::Path) -> String {
+    format!("\"{}\"", path.to_string_lossy())
+}
+
+#[test]
+fn cli_shell_scripted_local_workflow_and_context() {
+    let outer = TempDir::new("shell-local");
+    let state = TempDir::new("shell-local-state");
+    let root = outer.path.join("work repo");
+    fs::create_dir_all(&root).unwrap();
+    let secret = totp::generate_secret();
+    let mut repo =
+        Repository::initialize_local(&root, PASSPHRASE, &secret[..], KdfConfig::for_tests())
+            .unwrap();
+    fs::write(root.join("base.txt"), "base\n").unwrap();
+    repo.add_paths(&["base.txt".to_string()]).unwrap();
+    repo.commit("base commit", "alice").unwrap();
+    drop(repo);
+    fs::write(root.join("new file.txt"), "hello shell\n").unwrap();
+    fs::write(root.join("feature.txt"), "feature work\n").unwrap();
+
+    let code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let envs = [
+        ("FRAGE_PASSPHRASE", PASSPHRASE),
+        ("FRAGE_TOTP", code.as_str()),
+    ];
+    let repo_arg = shell_quote(&root);
+    let script = format!(
+        "pwd\n\
+         context\n\
+         open {repo_arg}\n\
+         context\n\
+         status\n\
+         add \"new file.txt\"\n\
+         commit -m \"shell commit message\"\n\
+         branch create feature\n\
+         switch feature\n\
+         context\n\
+         add .\n\
+         commit -m \"feature commit\"\n\
+         switch main\n\
+         merge feature\n\
+         branch\n\
+         tag create v1\n\
+         tag list\n\
+         log --all --limit 5\n\
+         show HEAD\n\
+         pull-request create --source feature --target main --title \"Shell PR\" --description \"from shell\"\n\
+         pull-request list\n\
+         check\n\
+         compact --local --yes\n\
+         context\n\
+         close\n\
+         context\n\
+         exit\n"
+    );
+    let (ok, stdout, stderr) = run_frage_stdin(&["shell"], &envs, &state.path, &script);
+    assert!(ok, "shell script failed: stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("No repository or card context is open."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Opened local repository [work repo]"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Context: local repository"), "{stdout}");
+    assert!(stdout.contains("Branch: main"), "{stdout}");
+    assert!(stdout.contains("Staged 1 path(s)."), "{stdout}");
+    assert!(stdout.contains("[main "), "{stdout}");
+    assert!(stdout.contains("shell commit message"), "{stdout}");
+    assert!(stdout.contains("Created branch feature."), "{stdout}");
+    assert!(stdout.contains("Switched to branch feature."), "{stdout}");
+    assert!(stdout.contains("Branch: feature"), "{stdout}");
+    assert!(stdout.contains("Fast-forward main to"), "{stdout}");
+    assert!(stdout.contains("* main"), "{stdout}");
+    assert!(stdout.contains("Created tag v1 ->"), "{stdout}");
+    assert!(
+        stdout.contains("Created pull request #1: Shell PR"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("#1 [open] Shell PR (feature -> main)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Local repository check passed."),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Compacted local object store."), "{stdout}");
+    assert!(stdout.contains("Closed current context."), "{stdout}");
+    assert!(
+        !contains_shell_prompt(&stdout),
+        "unexpected prompt in piped output: {stdout}"
+    );
+
+    let code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let envs = [
+        ("FRAGE_PASSPHRASE", PASSPHRASE),
+        ("FRAGE_TOTP", code.as_str()),
+    ];
+    let (ok, stdout, stderr) = run_frage(
+        &[
+            "shell",
+            root.to_str().unwrap(),
+            "-c",
+            "context",
+            "-c",
+            "status",
+        ],
+        &envs,
+        &state.path,
+    );
+    assert!(ok, "one-shot shell failed: stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("Context: local repository"), "{stdout}");
+    assert!(stdout.contains("Branch: main"), "{stdout}");
+    assert!(stdout.contains("Working tree clean."), "{stdout}");
+    assert!(
+        !stdout.contains("Opened "),
+        "initial context should not print builtin output: {stdout}"
+    );
+}
+
+fn contains_shell_prompt(stdout: &str) -> bool {
+    stdout
+        .lines()
+        .any(|line| line.trim_start().starts_with("frage>"))
+}
+
+#[test]
+fn cli_shell_help_meta_commands_and_refusals() {
+    let state = TempDir::new("shell-meta-state");
+    let (ok, stdout, stderr) = run_frage(
+        &[
+            "shell",
+            "-c",
+            "context",
+            "-c",
+            "pwd",
+            "-c",
+            "help",
+            "-c",
+            "help commit",
+            "-c",
+            "--version",
+            "-c",
+            "version",
+        ],
+        &[],
+        &state.path,
+    );
+    assert!(
+        ok,
+        "meta shell commands failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("No repository or card context is open."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&std::env::current_dir().unwrap().display().to_string()),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Frage interactive shell builtins:"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Create a commit from the index"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("frage 0.1.0"), "{stdout}");
+    assert!(!stdout.contains("error:"), "{stdout}");
+
+    let (ok, _stdout, stderr) = run_frage(&["shell", "-c", "serve"], &[], &state.path);
+    assert!(!ok);
+    assert!(
+        stderr.contains("blocking foreground web server"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("separate terminal"), "{stderr}");
+
+    let (ok, stdout, stderr) = run_frage(&["shell", "-c", "shell"], &[], &state.path);
+    assert!(!ok);
+    assert!(stderr.contains("cannot be nested"), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+
+    let (ok, _stdout, stderr) = run_frage(&["shell", "-c", "bogus-command"], &[], &state.path);
+    assert!(!ok);
+    assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
+    assert!(!stderr.contains("error: error:"), "{stderr}");
+}
+
+#[test]
+fn cli_shell_script_error_handling_and_continue_on_error() {
+    let state = TempDir::new("shell-error-state");
+
+    // Piped scripts stop on the first failure unless --continue-on-error.
+    let (ok, stdout, stderr) = run_frage_stdin(
+        &["shell"],
+        &[],
+        &state.path,
+        "version\nbogus-command\nversion\n",
+    );
+    assert!(!ok);
+    assert_eq!(stdout.matches("frage 0.1.0").count(), 1, "stdout={stdout}");
+    assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
+
+    let (ok, stdout, stderr) = run_frage_stdin(
+        &["shell", "--continue-on-error"],
+        &[],
+        &state.path,
+        "version\nbogus-command\nversion\n",
+    );
+    assert!(!ok);
+    assert_eq!(stdout.matches("frage 0.1.0").count(), 2, "stdout={stdout}");
+    assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
+    assert!(
+        stderr.contains("one or more shell commands failed"),
+        "{stderr}"
+    );
+
+    // Repeatable -c one-shot execution follows the same error policy.
+    let (ok, stdout, stderr) = run_frage(
+        &[
+            "shell",
+            "-c",
+            "bogus-command",
+            "-c",
+            "version",
+            "--continue-on-error",
+        ],
+        &[],
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(stdout.contains("frage 0.1.0"), "{stdout}");
+    assert!(
+        stderr.contains("one or more shell commands failed"),
+        "{stderr}"
+    );
+
+    let (ok, stdout, _stderr) = run_frage_stdin(
+        &["shell"],
+        &[],
+        &state.path,
+        "open \"unterminated\nversion\n",
+    );
+    assert!(!ok);
+    assert!(
+        !stdout.contains("frage 0.1.0"),
+        "unterminated quote should stop the script: {stdout}"
+    );
+}
+
+#[test]
+fn cli_shell_destructive_confirmation_and_yes_override() {
+    let root = TempDir::new("shell-destructive");
+    let state = TempDir::new("shell-destructive-state");
+    let secret = totp::generate_secret();
+    let mut repo =
+        Repository::initialize_local(&root.path, PASSPHRASE, &secret[..], KdfConfig::for_tests())
+            .unwrap();
+    fs::write(root.path.join("a.txt"), "a\n").unwrap();
+    repo.add_paths(&["a.txt".to_string()]).unwrap();
+    repo.commit("initial", "alice").unwrap();
+    drop(repo);
+    let root_s = root.path.to_str().unwrap().to_string();
+    let code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let envs = [
+        ("FRAGE_PASSPHRASE", PASSPHRASE),
+        ("FRAGE_TOTP", code.as_str()),
+    ];
+
+    // Non-TTY destructive commands fail clearly without --yes/FRAGE_SHELL_YES.
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", &root_s, "-c", "compact --local"],
+        &envs,
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("requires confirmation"), "{stderr}");
+    assert!(stderr.contains("FRAGE_SHELL_YES"), "{stderr}");
+
+    // A trailing --yes inside the shell command confirms it.
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", &root_s, "-c", "compact --local --yes"],
+        &envs,
+        &state.path,
+    );
+    assert!(
+        ok,
+        "compact --local --yes failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("Compacted local object store."), "{stdout}");
+
+    // FRAGE_SHELL_YES also works, as does the shell startup --yes flag.
+    let mut envs_yes = envs.to_vec();
+    envs_yes.push(("FRAGE_SHELL_YES", "1"));
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", &root_s, "-c", "compact --local"],
+        &envs_yes,
+        &state.path,
+    );
+    assert!(
+        ok,
+        "FRAGE_SHELL_YES compact failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("Compacted local object store."), "{stdout}");
+
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", "--yes", &root_s, "-c", "compact --local"],
+        &envs,
+        &state.path,
+    );
+    assert!(
+        ok,
+        "shell --yes compact failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("Compacted local object store."), "{stdout}");
+
+    // format is gated before any filesystem or credential work.
+    let card = root.path.join("new-card");
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", "-c", &format!("format {}", shell_quote(&card))],
+        &[],
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(stderr.contains("requires confirmation"), "{stderr}");
+    assert!(!card.exists());
+    assert!(stdout.is_empty(), "{stdout}");
+}
+
+#[test]
+fn cli_shell_card_context_and_local_only_guard() {
+    let root = TempDir::new("shell-card");
+    let state = TempDir::new("shell-card-state");
+    let card = root.path.join("my-card");
+    let destination = root.path.join("cloned pc");
+    let secret = totp::generate_secret();
+    let store =
+        CardStore::initialize(&card, PASSPHRASE, &secret[..], KdfConfig::for_tests()).unwrap();
+    drop(store);
+    let code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let envs = [
+        ("FRAGE_PASSPHRASE", PASSPHRASE),
+        ("FRAGE_TOTP", code.as_str()),
+    ];
+    let card_s = card.to_str().unwrap().to_string();
+
+    let (ok, stdout, stderr) = run_frage(
+        &[
+            "shell",
+            &card_s,
+            "-c",
+            "context",
+            "-c",
+            "check",
+            "-c",
+            "device list",
+        ],
+        &envs,
+        &state.path,
+    );
+    assert!(
+        ok,
+        "card shell commands failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("Context: card repository"), "{stdout}");
+    assert!(stdout.contains("Name:   my-card"), "{stdout}");
+    assert!(stdout.contains("Card repository check passed."), "{stdout}");
+    assert!(stdout.contains("Key envelope for repository"), "{stdout}");
+    assert!(!stdout.contains("frage [my-card]"), "{stdout}");
+
+    // compact injects the card path and still requires confirmation.
+    let (ok, stdout, stderr) = run_frage(&["shell", &card_s, "-c", "compact"], &envs, &state.path);
+    assert!(!ok);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("requires confirmation"), "{stderr}");
+
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", &card_s, "-c", "compact --yes"],
+        &envs,
+        &state.path,
+    );
+    assert!(ok, "card compact failed: stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("Compacted card repository to generation 2."),
+        "{stdout}"
+    );
+
+    // recovery generate gets the card path injected and prints codes without
+    // requiring shell history storage.
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", &card_s, "-c", "recovery generate --count 1"],
+        &envs,
+        &state.path,
+    );
+    assert!(
+        ok,
+        "card recovery generate failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("Generated 1 recovery code(s)."), "{stdout}");
+    assert!(stdout.contains("FRAGE-REC-"), "{stdout}");
+
+    // Local-only commands are refused in card context unless --repository is explicit.
+    let (ok, stdout, stderr) = run_frage(&["shell", &card_s, "-c", "status"], &envs, &state.path);
+    assert!(!ok);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("needs a local repository context"),
+        "{stderr}"
+    );
+
+    // clone <destination> in card context injects the card path and adopts
+    // the cloned destination as the new local context.
+    let code = totp::code_at(&secret[..], now_unix()).unwrap();
+    let envs = [
+        ("FRAGE_PASSPHRASE", PASSPHRASE),
+        ("FRAGE_TOTP", code.as_str()),
+    ];
+    let clone_command = format!("clone {}", shell_quote(&destination));
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", &card_s, "-c", &clone_command, "-c", "context"],
+        &envs,
+        &state.path,
+    );
+    assert!(ok, "card clone failed: stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("Cloned Frage repository."), "{stdout}");
+    assert!(
+        stdout.contains("Context: local repository [cloned pc]"),
+        "{stdout}"
+    );
+    assert!(destination.join(".frage").join("STATE.FRAGE").is_file());
+
+    // Device revoke is a destructive shell command and needs confirmation.
+    let (ok, _stdout, stderr) = run_frage(
+        &["shell", &card_s, "-c", "device revoke slot-1"],
+        &envs,
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(stderr.contains("requires confirmation"), "{stderr}");
+}
+
+#[test]
+fn cli_shell_non_interactive_modes_do_not_write_history() {
+    let state = TempDir::new("shell-history-state");
+    let history = state.path.join("shell_history_file");
+
+    let envs = [("FRAGE_HISTORY_FILE", history.to_str().unwrap())];
+    let (ok, stdout, stderr) = run_frage_stdin(&["shell"], &envs, &state.path, "version\n");
+    assert!(ok, "piped shell failed: stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("frage 0.1.0"), "{stdout}");
+    assert!(
+        !history.exists(),
+        "non-interactive shell must not write history"
+    );
+
+    let (ok, stdout, stderr) = run_frage(
+        &["shell", "--no-history", "-c", "version"],
+        &envs,
+        &state.path,
+    );
+    assert!(ok, "one-shot shell failed: stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("frage 0.1.0"), "{stdout}");
+    assert!(!history.exists(), "one-shot shell must not write history");
+}
+
+#[test]
+fn cli_shell_rejects_initial_path_conflicts_and_invalid_ttl() {
+    let state = TempDir::new("shell-args-state");
+    let root = TempDir::new("shell-args-repo");
+    let (ok, _stdout, stderr) = run_frage(
+        &[
+            "shell",
+            "--repository",
+            root.path.to_str().unwrap(),
+            root.path.to_str().unwrap(),
+        ],
+        &[],
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(stderr.contains("not both"), "{stderr}");
+
+    let (ok, _stdout, stderr) = run_frage(
+        &["shell"],
+        &[("FRAGE_SHELL_UNLOCK_TTL", "not-a-number")],
+        &state.path,
+    );
+    assert!(!ok);
+    assert!(stderr.contains("FRAGE_SHELL_UNLOCK_TTL"), "{stderr}");
+}
