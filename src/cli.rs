@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -231,6 +232,31 @@ enum Command {
         #[arg(long)]
         foreground: bool,
     },
+    /// Watch removable drives (or explicit roots) and open `frage shell` when
+    /// a Frage card is inserted.
+    Watch {
+        /// Scan only these roots (files or directories) instead of auto-detected
+        /// removable drives. Repeatable.
+        #[arg(long)]
+        root: Vec<PathBuf>,
+        /// Poll interval in seconds (minimum 1).
+        #[arg(long, default_value_t = 2)]
+        interval: u64,
+        /// Scan once, launch for every currently detected card, and exit.
+        #[arg(long)]
+        once: bool,
+        /// Print what would be launched without starting terminal windows.
+        #[arg(long)]
+        dry_run: bool,
+        /// Suppress routine watcher status messages.
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Manage the per-user login autostart entry for `frage watch`.
+    Autostart {
+        #[command(subcommand)]
+        action: AutostartAction,
+    },
     /// Start an interactive, Git-like shell exposing every non-blocking Frage command.
     Shell {
         /// Local repository or card path to open as the initial shell context.
@@ -251,6 +277,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum AutostartAction {
+    /// Install or replace the current user's login autostart entry.
+    Install,
+    /// Remove the current user's login autostart entry.
+    Uninstall,
+    /// Show whether the current user's autostart entry is installed.
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -504,6 +540,14 @@ fn dispatch_command(repository: Option<&Path>, command: Command) -> Result<()> {
         Command::Serve {
             port, allow_write, ..
         } => cmd_serve(repository, port, allow_write),
+        Command::Watch {
+            root,
+            interval,
+            once,
+            dry_run,
+            quiet,
+        } => cmd_watch(root, interval, once, dry_run, quiet),
+        Command::Autostart { action } => cmd_autostart(action),
         Command::Shell { .. } => bail!("`shell` cannot be nested inside an existing shell"),
     }
 }
@@ -2097,6 +2141,110 @@ fn pr_state_label(state: &frage::repository::PullRequestState) -> &'static str {
         Merged => "merged",
         Closed => "closed",
     }
+}
+
+fn cmd_watch(
+    roots: Vec<PathBuf>,
+    interval: u64,
+    once: bool,
+    dry_run: bool,
+    quiet: bool,
+) -> Result<()> {
+    if interval == 0 {
+        bail!("--interval must be at least 1 second");
+    }
+    for root in &roots {
+        if !root.exists() {
+            bail!("watch root does not exist: {}", root.display());
+        }
+    }
+    let exe = std::env::current_exe().context("locating the running frage executable")?;
+    let mut watcher = frage::launcher::CardWatcher::new();
+    if !once && !quiet {
+        if roots.is_empty() {
+            println!("Watching removable drives for Frage cards (Ctrl+C to exit)...");
+        } else {
+            println!(
+                "Watching {} path(s) for Frage cards (Ctrl+C to exit)...",
+                roots.len()
+            );
+        }
+    }
+    loop {
+        let scan_roots = if roots.is_empty() {
+            frage::launcher::removable_roots()
+        } else {
+            roots.clone()
+        };
+        let update = watcher.poll(&scan_roots);
+        for card in &update.detected {
+            if !quiet {
+                println!("Detected Frage card: {}", card.path.display());
+            }
+            if dry_run {
+                println!(
+                    "would launch: {} shell {}",
+                    exe.display(),
+                    card.path.display()
+                );
+            } else {
+                match frage::launcher::launch_shell_in_terminal(&exe, &card.path) {
+                    Ok(()) => {
+                        if !quiet {
+                            println!("Launched frage shell for {}", card.path.display());
+                        }
+                    }
+                    Err(err) if once => {
+                        return Err(err).with_context(|| {
+                            format!("launching frage shell for {}", card.path.display())
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "warning: could not launch frage shell for {}: {err:#}",
+                            card.path.display()
+                        );
+                    }
+                }
+            }
+        }
+        if !quiet {
+            for path in &update.removed {
+                println!("Removed Frage card: {}", path.display());
+            }
+        }
+        if once {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(interval));
+    }
+}
+
+fn cmd_autostart(action: AutostartAction) -> Result<()> {
+    match action {
+        AutostartAction::Install => {
+            let exe = std::env::current_exe().context("locating the running frage executable")?;
+            let path = frage::launcher::install_autostart(&exe)?;
+            println!("Installed autostart entry: {}", path.display());
+        }
+        AutostartAction::Uninstall => {
+            let (path, removed) = frage::launcher::uninstall_autostart()?;
+            if removed {
+                println!("Removed autostart entry: {}", path.display());
+            } else {
+                println!("Autostart entry not installed: {}", path.display());
+            }
+        }
+        AutostartAction::Status => {
+            let (path, installed) = frage::launcher::autostart_status()?;
+            if installed {
+                println!("Autostart installed: {}", path.display());
+            } else {
+                println!("Autostart not installed: {}", path.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_serve(repository: Option<&Path>, port: u16, allow_write: bool) -> Result<()> {

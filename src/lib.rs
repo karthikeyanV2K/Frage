@@ -13,6 +13,7 @@ pub mod block;
 pub mod crypto;
 pub mod device;
 pub mod envelope;
+pub mod launcher;
 pub mod lock;
 pub mod pull_request;
 pub mod raw;

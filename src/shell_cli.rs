@@ -989,6 +989,9 @@ impl ShellRuntime {
                 foreground: true, ..
             } => {}
             Command::Shell { .. } => bail!("`shell` cannot be nested inside an existing shell"),
+            Command::Watch { .. } => bail!(
+                "`watch` runs in the background and blocks the shell; exit and run `frage watch` in a separate terminal, or enable it with `frage autostart install`"
+            ),
             _ => {}
         }
         if matches!(

@@ -1874,3 +1874,260 @@ fn cli_shell_json_output_mode_reports_structured_results() {
     assert_eq!(record["command"], "version");
     assert_eq!(record["ok"], true);
 }
+
+#[test]
+fn cli_watch_once_detects_cards_and_dry_runs() {
+    let root = TempDir::new("watch-root");
+    let state = TempDir::new("watch-state");
+    let card_dir = root.path.join("card");
+    fs::create_dir_all(card_dir.join("FRAGE")).unwrap();
+    fs::write(
+        card_dir.join("FRAGE").join("ENCRYPTION_KEY_A.FRAGE"),
+        b"dummy",
+    )
+    .unwrap();
+    let image = root.path.join("card.FRAGE.img");
+    fs::write(&image, b"FRAGEIMG1payload").unwrap();
+    fs::write(root.path.join("not-a-card.txt"), b"plain text").unwrap();
+
+    let root_s = root.path.to_str().unwrap();
+    let (ok, stdout, stderr) = run_frage(
+        &["watch", "--root", root_s, "--once", "--dry-run"],
+        &[],
+        &state.path,
+    );
+    assert!(ok, "watch failed: stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains(&format!("Detected Frage card: {}", card_dir.display())),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("Detected Frage card: {}", image.display())),
+        "stdout={stdout}"
+    );
+    assert_eq!(
+        stdout.matches("would launch:").count(),
+        2,
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("shell {}", card_dir.display())),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("shell {}", image.display())),
+        "stdout={stdout}"
+    );
+    assert!(
+        !stdout.contains("Launched frage shell"),
+        "dry run must not launch: stdout={stdout}"
+    );
+}
+
+#[test]
+fn cli_watch_continuous_detects_insertion_and_reinsertion() {
+    let root = TempDir::new("watch-live-root");
+    let state = TempDir::new("watch-live-state");
+    let root_s = root.path.to_str().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_frage"))
+        .args(["watch", "--root", root_s, "--interval", "1", "--dry-run"])
+        .env("FRAGE_STATE_DIR", &state.path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let guard = ChildGuard(child);
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut output = String::new();
+    let wait_for = |rx: &mpsc::Receiver<String>,
+                    output: &mut String,
+                    needle: &str,
+                    count: usize,
+                    timeout: Duration| {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if output.matches(needle).count() >= count {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {needle:?} x{count}; output: {output:?}"
+            );
+            match rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    output.push_str(&line);
+                    output.push('\n');
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("timed out waiting for {needle:?} x{count}; output: {output:?}")
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("watcher exited; output: {output:?}")
+                }
+            }
+        }
+    };
+    let timeout = Duration::from_secs(15);
+    wait_for(&rx, &mut output, "Watching 1 path(s)", 1, timeout);
+
+    let card = root.path.join("live-card");
+    fs::create_dir_all(card.join("FRAGE")).unwrap();
+    fs::write(card.join("FRAGE").join("ENCRYPTION_KEY_A.FRAGE"), b"dummy").unwrap();
+    wait_for(&rx, &mut output, "would launch:", 1, timeout);
+
+    // While the card remains present it must not launch again.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        output.matches("would launch:").count(),
+        1,
+        "output={output}"
+    );
+
+    // Removing and reinserting re-arms the watcher.
+    fs::remove_dir_all(&card).unwrap();
+    wait_for(&rx, &mut output, "Removed Frage card:", 1, timeout);
+    fs::create_dir_all(card.join("FRAGE")).unwrap();
+    fs::write(card.join("FRAGE").join("ENCRYPTION_KEY_A.FRAGE"), b"dummy").unwrap();
+    wait_for(&rx, &mut output, "would launch:", 2, timeout);
+    drop(guard);
+}
+
+#[test]
+fn cli_autostart_install_status_uninstall_round_trip() {
+    let startup_dir = TempDir::new("autostart");
+    let state = TempDir::new("autostart-state");
+    let startup_s = startup_dir.path.to_str().unwrap();
+
+    let (ok, stdout, stderr) = run_frage(
+        &["autostart", "status"],
+        &[("FRAGE_AUTOSTART_DIR", startup_s)],
+        &state.path,
+    );
+    assert!(ok, "status failed: stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("Autostart not installed:"),
+        "stdout={stdout}"
+    );
+
+    let (ok, stdout, stderr) = run_frage(
+        &["autostart", "install"],
+        &[("FRAGE_AUTOSTART_DIR", startup_s)],
+        &state.path,
+    );
+    assert!(ok, "install failed: stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("Installed autostart entry:"),
+        "stdout={stdout}"
+    );
+    let entries: Vec<_> = fs::read_dir(&startup_dir.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1, "entries={entries:?}");
+    let content = fs::read_to_string(&entries[0]).unwrap();
+    assert!(
+        content.contains("watch") && content.contains("--quiet"),
+        "content={content:?}"
+    );
+    assert!(
+        content.contains("frage"),
+        "entry should reference frage executable: {content:?}"
+    );
+
+    let (ok, stdout, stderr) = run_frage(
+        &["autostart", "status"],
+        &[("FRAGE_AUTOSTART_DIR", startup_s)],
+        &state.path,
+    );
+    assert!(ok);
+    assert!(
+        stdout.contains("Autostart installed:"),
+        "stdout={stdout} stderr={stderr}"
+    );
+
+    let (ok, stdout, stderr) = run_frage(
+        &["autostart", "uninstall"],
+        &[("FRAGE_AUTOSTART_DIR", startup_s)],
+        &state.path,
+    );
+    assert!(ok);
+    assert!(
+        stdout.contains("Removed autostart entry:"),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(fs::read_dir(&startup_dir.path).unwrap().next().is_none());
+
+    let (ok, stdout, stderr) = run_frage(
+        &["autostart", "uninstall"],
+        &[("FRAGE_AUTOSTART_DIR", startup_s)],
+        &state.path,
+    );
+    assert!(ok);
+    assert!(
+        stdout.contains("Autostart entry not installed:"),
+        "stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[test]
+fn cli_watch_rejects_bad_arguments_and_shell_refuses_watch() {
+    let root = TempDir::new("watch-bad-root");
+    let state = TempDir::new("watch-bad-state");
+    let missing = root.path.join("does-not-exist");
+    let missing_s = missing.to_str().unwrap();
+    let (ok, _stdout, stderr) = run_frage(
+        &["watch", "--root", missing_s, "--once", "--dry-run"],
+        &[],
+        &state.path,
+    );
+    assert!(!ok, "missing root should fail");
+    assert!(
+        stderr.contains("watch root does not exist"),
+        "stderr={stderr}"
+    );
+
+    let root_s = root.path.to_str().unwrap();
+    let (ok, _stdout, stderr) = run_frage(
+        &[
+            "watch",
+            "--root",
+            root_s,
+            "--interval",
+            "0",
+            "--once",
+            "--dry-run",
+        ],
+        &[],
+        &state.path,
+    );
+    assert!(!ok, "zero interval should fail");
+    assert!(
+        stderr.contains("--interval must be at least 1"),
+        "stderr={stderr}"
+    );
+
+    let (ok, _stdout, stderr) = run_frage(
+        &[
+            "shell",
+            "-c",
+            &format!("watch --once --root {root_s} --dry-run"),
+        ],
+        &[],
+        &state.path,
+    );
+    assert!(!ok, "shell should refuse watch");
+    assert!(stderr.contains("watch"), "stderr={stderr}");
+    assert!(stderr.contains("separate terminal"), "stderr={stderr}");
+}
